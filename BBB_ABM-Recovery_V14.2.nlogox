@@ -1,0 +1,3331 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.3" snapToGrid="true">
+  <code><![CDATA[;;; ============================================================
+;;; BLOOD-BRAIN BARRIER: 2D CROSS-SECTIONAL AGENT-BASED MODEL
+;;; WITH TISSUE TRAUMA EXTENSION
+;;; ============================================================
+;;; Based on: He et al. MedComm 2026; Shen et al. Aging Dis. 2024;
+;;;           Rupress JCB 2015; Pubmed 37188542; PMC2634288;
+;;;           PMC10252410; PMC4751726; PMC3943847;
+;;;           Bhatt et al. Nat Rev Neurol 2023;
+;;;           Corps et al. Brain 2015; Jiang et al. Prog Neurobiol 2018
+;;;
+;;; SPATIAL LAYOUT (y-axis, bottom to top):
+;;;   y = 0..4   : Blood lumen (vascular space)
+;;;   y = 5..6   : BMEC layer (endothelial cells) -- ACTIVATED in trauma
+;;;   y = 7      : Basement membrane / pericyte layer
+;;;   y = 8..9   : Astrocyte endfeet layer
+;;;   y = 10..16 : CNS parenchyma (neurons, microglia, OPCs, PVMs,
+;;;                leukocytes post-transmigration)
+;;;
+;;; BASELINE PATCH CHEMICAL FIELDS:
+;;;   ang1-level   : Angiopoietin-1  (astrocyte/pericyte → BMEC TJ up)
+;;;   shh-level    : Sonic Hedgehog  (astrocyte → BMEC TJ up)
+;;;   pdgf-level   : PDGF-B          (BMEC → pericyte recruitment)
+;;;   tnfa-level   : TNF-α / IL-6    (microglia/pericyte → TJ down)
+;;;   vegf-level   : VEGF            (pericyte/astrocyte → permeability)
+;;;   mmp-level    : MMP-2/9         (pericyte/microglia → ECM/TJ degrade)
+;;;   no-level     : NO / PgE2       (neuron/astrocyte → pericyte relax)
+;;;   glucose-cnc  : Glucose         (GLUT1 transport; luminal → CNS)
+;;;   glutamate    : Glutamate        (neuron release, EAAT clearance)
+;;;
+;;; TRAUMA PATCH CHEMICAL FIELDS (NEW):
+;;;   damp-level   : DAMPs (HMGB1, ATP, HSPs) — released by necrotic BMECs
+;;;   ros-level    : Reactive oxygen species — I-R burst + leukocyte burst
+;;;   thrombin-level: Thrombin (PAR-1 activator) — coagulation cascade
+;;;   ang2-level   : Angiopoietin-2 — WPB exocytosis; antagonises Ang-1
+;;;   il1b-level   : IL-1β / IL-18 — NLRP3 inflammasome product
+;;;   nlrp3-level  : NLRP3 inflammasome activation proxy
+;;;   icam1-level  : ICAM-1/VCAM-1 on BMECs — leukocyte adhesion
+;;;   edema-index  : Derived oedema severity (vasogenic + cytotoxic)
+;;; ============================================================
+
+extensions []
+
+;; ── BREED DECLARATIONS ────────────────────────────────────────
+breed [BMECs BMEC]              ;; Brain microvascular endothelial cells
+breed [pericytes pericyte]      ;; Mural cells (abluminal to BMEC)
+breed [astrocytes astrocyte]    ;; Endfeet ensheathing capillary
+breed [microglia microglium]    ;; Resident CNS immune cells
+breed [neurons neuron]          ;; CNS neurons (glutamatergic)
+breed [opcs opc]                ;; Oligodendrocyte progenitor cells
+breed [pvms pvm]                ;; Perivascular macrophages
+breed [molecules molecule]      ;; Visual tracers / drugs
+breed [leukocytes leukocyte]    ;; NEW: infiltrating neutrophils/monocytes
+
+;; ── PATCH VARIABLES ───────────────────────────────────────────
+patches-own [
+  zone               ;; "blood" | "bmec" | "basement" | "endfeet" | "parenchyma"
+  ;; Baseline signals
+  ang1-level         ;; Angiopoietin-1 [0-15]
+  shh-level          ;; Sonic Hedgehog [0-15]
+  pdgf-level         ;; PDGF-B [0-15]
+  tnfa-level         ;; TNF-α/IL-6 [0-15]
+  vegf-level         ;; VEGF [0-15]
+  mmp-level          ;; MMP-2/9 [0-15]
+  no-level           ;; NO/PgE2 [0-15]
+  glucose-cnc        ;; Glucose concentration [0-100]
+  glutamate-cnc      ;; Glutamate [0-15]
+  ecm-integrity      ;; Basement membrane ECM state [0-1]
+  wnt-level          ;; Wnt/β-catenin signal [0-10]
+  ;; Trauma signals (NEW)
+  damp-level         ;; DAMPs (HMGB1, ATP, HSPs) [0-15]
+  ros-level          ;; Reactive oxygen species [0-15]
+  thrombin-level     ;; Thrombin/PAR-1 [0-15]
+  ang2-level         ;; Angiopoietin-2 (WPB release) [0-15]
+  il1b-level         ;; IL-1β / IL-18 (NLRP3 output) [0-15]
+  nlrp3-level        ;; NLRP3 inflammasome activation [0-1]
+  icam1-level        ;; ICAM-1/VCAM-1 adhesion molecules [0-15]
+  edema-index        ;; Derived oedema severity [0-1] (vasogenic+cytotoxic)
+  is-trauma-site     ;; Boolean: true if within trauma impact zone
+]
+
+;; ── BMEC VARIABLES ────────────────────────────────────────────
+BMECs-own [
+  tj-expression      ;; Tight junction level [0-1]
+  aj-integrity       ;; Adherens junction integrity [0-1]
+  glut1-activity     ;; GLUT1 transporter [0-1]
+  pgp-activity       ;; P-glycoprotein efflux [0-1]
+  bcrp-activity      ;; BCRP/ABCG2 efflux [0-1]
+  caveolae-rate      ;; Vesicular transcytosis rate [0-1]
+  permeability       ;; Overall paracellular permeability [0-1]
+  tie2-activation    ;; Ang-1/Tie-2 receptor state [0-1]
+  smo-activation     ;; Shh/Smo receptor [0-1]
+  tnfr1-activation   ;; TNF-R1 receptor [0-1]
+  glucose-flux       ;; Net glucose transport this tick
+  efflux-flux        ;; Net efflux (P-gp + BCRP) this tick
+  ;; Trauma-specific (NEW)
+  par1-activation    ;; PAR-1 receptor state (thrombin) [0-1]
+  il1r-activation    ;; IL-1R1 receptor state (IL-1β) [0-1]
+  nfkb-activity      ;; NF-κB signalling [0-1]
+  wpb-content        ;; Weibel-Palade body Ang-2 stores [0-1]
+  activation-state   ;; "normal" | "activated" | "pyroptotic"
+  ros-damage         ;; Cumulative oxidative damage to claudin-5 [0-1]
+  ;; Recovery variables (Sec 2.1.1)
+  last-tj-expression        ;; tj from previous tick (Rho-flare trigger)
+  rho-flare-active?         ;; Mech 1: Rho-flare local patch in progress
+  rho-flare-ticks-remaining ;; Mech 1: ticks until flare resolves
+  camp-level                ;; Mech 2: cAMP opposing RhoA/PAR-1 [0-1]
+  claudin5-transcription-rate ;; Mech 4: transcriptional overshoot [1.0-1.3]
+]
+
+;; ── PERICYTE VARIABLES ────────────────────────────────────────
+pericytes-own [
+  contractile-state  ;; "dilate" | "neutral" | "constrict" | "retract"
+  pdgfr-activation
+  ang1-secretion
+  tgfb-secretion
+  vegf-secretion
+  mmp-secretion
+  laminin-synthesis
+  coverage           ;; [0-1]
+  no-sensitivity
+  ;; Trauma (NEW)
+  detached?          ;; Ang-2-driven pericyte detachment flag
+  ticks-since-detached  ;; ticks since detachment (Mech 6)
+]
+
+;; ── ASTROCYTE VARIABLES ───────────────────────────────────────
+astrocytes-own [
+  endfeet-coverage
+  ang1-output
+  shh-output
+  vegfa-output
+  activation-state   ;; "resting" | "reactive"
+  no-output
+]
+
+;; ── MICROGLIA VARIABLES ───────────────────────────────────────
+microglia-own [
+  activation-state   ;; "resting" | "M1" | "M2"
+  tnfa-output
+  mmp-output
+  phagocytic-rate
+  damage-threshold
+]
+
+;; ── NEURON VARIABLES ──────────────────────────────────────────
+neurons-own [
+  firing-rate
+  glutamate-release
+  activity-state
+  distance-to-vessel
+]
+
+;; ── OPC VARIABLES ─────────────────────────────────────────────
+opcs-own [
+  maturation-state
+]
+
+;; ── PVM VARIABLES ─────────────────────────────────────────────
+pvms-own [
+  patrol-state
+  tnfa-output
+]
+
+;; ── LEUKOCYTE VARIABLES (NEW) ──────────────────────────────────
+leukocytes-own [
+  leuko-type         ;; "neutrophil" | "monocyte"
+  leuko-state        ;; "rolling" | "adhered" | "transmigrating" | "parenchymal"
+  mmp-output         ;; MMP-9 secretion rate
+  ros-output         ;; Respiratory burst ROS secretion
+  age-ticks          ;; How long since creation
+  transmigrated?     ;; Has crossed BMEC layer
+  rolling-counter    ;; Counts how long PMN rolls before transmigration, take 15 min (FIND REF)
+]
+
+;; ── MOLECULE (TRACER) VARIABLES ───────────────────────────────
+molecules-own [
+  mol-type
+  crossed-bmec
+]
+
+;; ── GLOBALS ───────────────────────────────────────────────────
+globals [
+  tick-count
+  ;; Burnin
+  baseline-edema-index     ;; resting edema tone captured at end of burn-in
+  baseline-mmp-total
+  baseline-tj
+  
+  minutes ; 2 ticks
+  hours ; 30 ticks
+  mean-tj-expression
+  mean-permeability
+  mean-glucose-cnc-parenchyma
+  total-tracer-crossed
+  total-tracer-cleared     ;; molecules that have refluxed back to blood
+  ecm-mean-integrity
+  inflammatory-index
+  neurovascular-coupling-index
+  capillary-diameter
+  ;; Trauma globals (NEW)
+  trauma-active?           ;; Is trauma currently being applied?
+  trauma-onset-tick        ;; Tick when trauma was triggered
+  mean-edema-index         ;; Mean oedema across all patches
+  mean-ros-level           ;; Mean ROS across BMEC zone
+  mean-il1b-level          ;; Mean IL-1β across all patches
+  total-leukocytes-in-cns  ;; Count of leukocytes that crossed BBB
+  ang2-ang1-ratio          ;; Ang-2 / Ang-1 balance monitor
+  bmec-pyroptosis-count    ;; Number of pyroptotic BMECs
+  ;; Recovery globals (Sec 2.1.1)
+  mean-camp-level          ;; Mean cAMP across BMECs (Mech 2)
+  mean-claudin5-overshoot  ;; Mean claudin-5 transcription rate (Mech 4)
+  rho-flare-count          ;; Cumulative Rho-flare events (Mech 1)
+  mean-pericyte-coverage   ;; Mean pericyte coverage (Mech 6)
+  detached-pericyte-count  ;; Currently detached pericytes
+  
+  total-TNFa
+  total-IL1b
+  total-DAMP
+  total-MMP
+  CNS-tracer
+  NO-parenchyma
+  
+  bmec-replacement-rate ;; derived value from BMEC-replacement-percent-per-day slider
+  BMEC-repopulation-count
+  
+  secondary-recruitment  ;; (declare; zero in setup & reset-trauma)
+  last-necrotic-count    ;; newly dead cells drive secondary recruitment
+  injury-memory
+  
+]
+
+;; ============================================================
+;;  SETUP
+;; ============================================================
+
+to setup
+  clear-all
+  set tick-count 0
+  set minutes 0
+  set hours 0
+  set capillary-diameter 1.0
+  set trauma-active? false
+  set trauma-onset-tick -1
+  set total-leukocytes-in-cns 0
+  set bmec-pyroptosis-count 0
+  ;; Recovery globals
+  set mean-camp-level 0
+  set mean-claudin5-overshoot 1.0
+  set rho-flare-count 0
+  set mean-pericyte-coverage 0
+  set detached-pericyte-count 0
+  set BMEC-repopulation-count 0
+  set secondary-recruitment 0
+  set last-necrotic-count 0
+  set injury-memory 0
+
+  setup-patches
+  setup-BMECs
+  setup-pericytes
+  setup-astrocytes
+  setup-microglia
+  setup-neurons
+  setup-opcs
+  setup-pvms
+set bmec-replacement-rate bmec-replacement-percent-per-day / 100 / 1440   ;; %/day → per-tick
+
+  ;; Initialise glucose gradient
+  ask patches with [zone = "blood"]      [ set glucose-cnc 90 + random 10 ]
+  ask patches with [zone = "bmec"]       [ set glucose-cnc 60 ]
+  ask patches with [zone = "basement"]   [ set glucose-cnc 50 ]
+  ask patches with [zone = "endfeet"]    [ set glucose-cnc 40 ]
+  ask patches with [zone = "parenchyma"] [ set glucose-cnc 20 + random 15 ]
+
+  ;; Initialise Wnt baseline
+  ask patches [ set wnt-level 3 ]
+  ask patches with [zone = "bmec"] [ set wnt-level 5 ]
+
+  ;; ECM integrity starts high
+  ask patches with [zone = "basement"] [ set ecm-integrity 1.0 ]
+
+  warm-up               ;; ← equilibrate to resting baseline before t = 0
+
+  update-globals
+  reset-ticks
+end
+
+
+to setup-patches
+  ask patches [
+    ifelse pycor <= 4 [ set zone "blood" ]
+    [ ifelse pycor <= 6 [ set zone "bmec" ]
+      [ ifelse pycor = 7 [ set zone "basement" ]
+        [ ifelse pycor <= 9 [ set zone "endfeet" ]
+          [ set zone "parenchyma" ] ] ] ]
+
+    ;; Zero all signals
+    set ang1-level 0  set shh-level 0   set pdgf-level 0
+    set tnfa-level 0  set vegf-level 0  set mmp-level 0
+    set no-level 0    set glutamate-cnc 0  set wnt-level 0
+    ;; Zero trauma signals
+    set damp-level 0  set ros-level 0   set thrombin-level 0
+    set ang2-level 0  set il1b-level 0  set nlrp3-level 0
+    set icam1-level 0 set edema-index 0
+    set is-trauma-site false
+    color-patch-by-zone
+  ]
+end
+
+to color-patch-by-zone
+  if zone = "blood"      [ set pcolor 95 ]
+  if zone = "bmec"       [ set pcolor 26 ]
+  if zone = "basement"   [ set pcolor 36 ]
+  if zone = "endfeet"    [ set pcolor 54 ]
+  if zone = "parenchyma" [ set pcolor 58 ]
+end
+
+to setup-BMECs ; orange ssquares
+  set-default-shape BMECs "square"
+  let x min-pxcor
+  while [x <= max-pxcor] [
+    create-BMECs 1 [
+      setxy x 5
+      set color orange + 1
+      set size 0.9
+      set tj-expression 1
+      set aj-integrity  1
+      set glut1-activity 0.80
+      set pgp-activity   0.85
+      set bcrp-activity  0.75
+      set caveolae-rate  0.05
+      set permeability   1 - tj-expression
+      set tie2-activation 0  set smo-activation 0  set tnfr1-activation 0
+      set par1-activation 0  set il1r-activation 0  set nfkb-activity 0
+      set wpb-content 1.0    ;; Full WPB stores at baseline
+      set activation-state "normal"
+      set ros-damage 0
+      set glucose-flux 0  set efflux-flux 0
+      ;; Recovery variables (Sec 2.1.1)
+      set last-tj-expression tj-expression
+      set rho-flare-active? false
+      set rho-flare-ticks-remaining 0
+      set camp-level 0
+      set claudin5-transcription-rate 1.0
+    ]
+    set x x + 1
+  ]
+end
+
+to setup-pericytes ; brown circles one row above BMECs
+  set-default-shape pericytes "circle"
+  let x (min-pxcor + 1)
+  while [x <= max-pxcor] [
+    create-pericytes 1 [
+      setxy x 7
+      set color brown
+      set size 1.1
+      set contractile-state "neutral"
+      set pdgfr-activation 0
+      set ang1-secretion 0.6  set tgfb-secretion 0.4
+      set vegf-secretion 0.3  set mmp-secretion 0.1
+      set laminin-synthesis 0.5
+      set coverage 0.85
+      set no-sensitivity 0.7
+      set detached? false
+      set ticks-since-detached 0
+    ]
+    set x x + 2
+  ]
+end
+
+to setup-astrocytes ; green open triangles
+  set-default-shape astrocytes "triangle 2"
+  let x min-pxcor
+  while [x <= max-pxcor] [
+    create-astrocytes 1 [
+      setxy x (8 + random 2)
+      set color green
+      set size 1.5
+      set endfeet-coverage 0.95 + random-float 0.05
+      set ang1-output 0.7  set shh-output 0.6
+      set vegfa-output 0.05  set activation-state "resting"
+      set no-output 0
+    ]
+    set x x + 1
+  ]
+end
+
+to setup-microglia ;violet arrows
+  set-default-shape microglia "arrow"
+  repeat initial-microglia [
+    create-microglia 1 [
+      setxy random-xcor (10 + random 7)
+      set color violet
+      set size 1.1
+      set activation-state "resting"
+      set tnfa-output 0  set mmp-output 0
+      set phagocytic-rate 0.1
+      set damage-threshold 3.0
+    ]
+  ]
+end
+
+to setup-neurons ; sky outline black circles
+  set-default-shape neurons "circle 2"
+  repeat initial-neurons [
+    create-neurons 1 [
+      setxy random-xcor (10 + random 6)
+      set color sky
+      set size 1.3
+      set firing-rate 0.3 + random-float 0.4
+      set glutamate-release firing-rate * 0.5
+      set activity-state "normal"
+      set distance-to-vessel 10 + random 5
+    ]
+  ]
+end
+
+to setup-opcs ; cyan triangles
+  set-default-shape opcs "triangle"
+  repeat 5 [
+    create-opcs 1 [
+      setxy random-xcor (11 + random 5)
+      set color cyan  set size 0.9
+      set maturation-state "progenitor"
+    ]
+  ]
+end
+
+to setup-pvms ; magenta outline open squares
+  set-default-shape pvms "square 2"
+  repeat 4 [
+    create-pvms 1 [
+      setxy random-xcor 8
+      set color magenta  set size 1.0
+      set patrol-state "patrolling"  set tnfa-output 0
+    ]
+  ]
+end
+
+;; ============================================================
+;;  BURN-IN / WARM-UP
+;; ============================================================
+
+to warm-up
+  ;; Baseline physiology only. Deliberately excluded:
+  ;;   - `tick`            → plots record nothing, t = 0 is a settled state
+  ;;   - run-trauma-cascade / spawn-leukocytes  → no trauma during burn-in
+  ;;   - apply-inflammation? / apply-injury?    → switches must not fire
+  ;;   - move-tracers      → molecules are added by button, none exist yet
+  ;;   - leukocyte-step    → no leukocytes exist without trauma
+  ;; Order matches `go` exactly, so fields equilibrate consistently.
+  repeat burn-in-ticks [
+    ask neurons    [ neuron-step ]
+    ask astrocytes [ astrocyte-step ]
+    ask pericytes  [ pericyte-step ]
+    ask microglia  [ microglia-step ]
+    ask pvms       [ pvm-step ]
+    ask BMECs      [ bmec-step ]
+
+    diffuse-signals
+    decay-signals
+    repair-ecm
+    update-edema-index
+    transport-glucose
+    efflux-transport
+  ]
+
+  scrub-warmup-artifacts
+end
+
+to scrub-warmup-artifacts
+  ;; bmec-step fires Rho-flares during burn-in (rho-flare-probability = 0.4 by
+  ;; default), incrementing a cumulative counter and possibly leaving a flare
+  ;; mid-flight. Reset both, or tick 1 inherits a phantom flare history.
+  ask BMECs [
+    set rho-flare-active?         false
+    set rho-flare-ticks-remaining 0
+    set last-tj-expression tj-expression   ;; else tick 1 reads as a TJ drop
+  ]
+
+  set rho-flare-count         0
+  set bmec-pyroptosis-count   0
+  set total-leukocytes-in-cns 0
+  set total-tracer-crossed    0
+  ;; set total-tracer-cleared 0            ;; if you added the efflux counter
+  set minutes    0
+  set hours      0
+  set tick-count 0
+
+  ;; Capture the resting state so post-trauma change is a deflection, not a level
+  update-globals
+  set baseline-edema-index mean-edema-index
+  set baseline-mmp-total   sum [mmp-level] of patches
+  set baseline-tj          mean-tj-expression
+end
+
+;; ============================================================
+;;  MAIN GO PROCEDURE
+;; ============================================================
+
+to go
+  set tick-count ticks
+  
+  set minutes minutes + 1
+  
+  ifelse tick-count < 3
+    [set hours 0]
+    [if minutes mod 60 = 0
+      [set hours hours + 1]
+  ]
+
+  ;; 1. Cell behaviours
+  ask neurons      [ neuron-step ]
+  ask astrocytes   [ astrocyte-step ]
+  ask pericytes    [ pericyte-step ]
+  ask microglia    [ microglia-step ]
+  ask pvms         [ pvm-step ]
+  ask BMECs        [ bmec-step ]
+  repopulate-BMECS
+  ask leukocytes   [ leukocyte-step ]    ;; NEW
+
+  ;; 2. Trauma-specific processes (NEW)
+  if trauma-active? [ run-trauma-cascade ]
+
+  ;; 3. Diffuse all chemical signals
+  diffuse-signals
+
+  ;; 4. Decay signals and repair ECM
+  decay-signals
+  repair-ecm
+
+  ;; 5. Compute derived oedema index (NEW)
+  update-edema-index
+
+  ;; 6. Transport
+  transport-glucose
+  efflux-transport
+  move-tracers
+  
+  ;; 7. Secondary REcruitment + delayed endothelial MMP burst (2nd peak)
+  update-secondary-recruitment
+  apply-secondary-mmp
+
+  ;; 8. Legacy perturbation toggles
+  if apply-inflammation? [ apply-inflammation ]
+  if apply-injury?       [ apply-ecm-injury ]
+
+  ;; 9. Spawn leukocytes if ICAM-1 is high (NEW)
+  if trauma-active? [ spawn-leukocytes ]
+
+  ;; 10. Patch colouring
+  color-patches
+
+  ;; 11. Update monitors
+  update-globals
+
+  tick
+end
+
+;;============================================================
+;; SECONDARY RECRUITMENT FOR 2ND PEAK
+;;============================================================
+;; accumulate an injury "memory" during the acute phase, released as delayed recruitment
+
+to update-secondary-recruitment
+  let tst ticks - trauma-onset-tick
+
+  ;; latch the acute injury dose during the first ~200 min (scales with severity)
+  if tst >= 0 and tst < 200 [
+    set injury-memory injury-memory + (sum [damp-level] of patches) / 100
+  ]
+
+  ;; release as a delayed drive, active only in the 12h-48h window so the
+  ;; wave peaks around day 2 rather than fusing with the acute peak
+  if tst > 720 and tst < 2880 [
+    set secondary-recruitment secondary-recruitment + injury-memory * 5.0e-6
+  ]
+
+  ;; decay with ~1-day half-life; NO cap (the 0.5 cap caused the plateau)
+  set secondary-recruitment secondary-recruitment * 0.9990
+  set secondary-recruitment max list 0 secondary-recruitment
+end
+
+;; ============================================================
+;;  DELAYED MMP-9 BURST AT THE ENDOTHELIUM  (Mechanism 3 driver)
+;;  Applies the day-2 neutrophil MMP-9 load directly at the BMEC
+;;  layer, where it degrades the junction, bypassing the multi-stage
+;;  leukocyte spawn->roll->cross->walk chain (which diluted the signal
+;;  across zones and columns). Explicit leukocytes remain for
+;;  visualisation but are no longer the load-bearing path for peak 2.
+;; ============================================================
+to apply-secondary-mmp
+  if secondary-recruitment > 0.001 [
+    ask patches with [zone = "bmec"] [
+      set mmp-level min list 15 (mmp-level + secondary-recruitment * 0.17)
+    ]
+  ]
+end
+
+;; ============================================================
+;;  NEURON STEP
+;; ============================================================
+
+to neuron-step
+  set firing-rate neuronal-activity * (0.5 + random-float 0.5)
+  set glutamate-release firing-rate * 0.6
+  ask patch-here [ set glutamate-cnc glutamate-cnc + [glutamate-release] of myself * 0.3 ]
+  set activity-state ifelse-value firing-rate > 0.7 ["high"]
+                    [ifelse-value firing-rate > 0.3 ["normal"] ["low"]]
+  set color ifelse-value activity-state = "high" [sky]
+            [ifelse-value activity-state = "normal" [blue + 1] [blue + 3]]
+end
+
+;; ============================================================
+;;  ASTROCYTE STEP
+;; ============================================================
+
+to astrocyte-step
+  let local-glut [glutamate-cnc] of patch-here
+  set no-output local-glut * 0.4 * endfeet-coverage
+  set ang1-output 0.7 * endfeet-coverage
+  set shh-output  0.6 * endfeet-coverage
+
+  if activation-state = "reactive" [
+    set vegfa-output 0.5
+    set ang1-output ang1-output * 0.6
+  ]
+
+  ask patch-here [
+    set ang1-level ang1-level + [ang1-output] of myself
+    set shh-level  shh-level  + [shh-output]  of myself
+    set no-level   no-level   + [no-output]   of myself
+    set vegf-level vegf-level + [vegfa-output] of myself
+  ]
+
+  let local-tnfa [tnfa-level] of patch-here
+  let local-il1b [il1b-level] of patch-here
+  set activation-state ifelse-value (local-tnfa > 4 or local-il1b > 3) ["reactive"] ["resting"]
+  set color ifelse-value activation-state = "reactive" [yellow] [green]
+end
+
+;; ============================================================
+;;  PERICYTE STEP
+;; ============================================================
+
+to pericyte-step
+  ;; RECOVERY MECH 6: pericyte repopulation
+  ;; Detached pericytes can re-attach with probability pericyte-repopulation-rate
+  ;; Coverage rebuilds gradually after re-attachment (Hori 2004; Armulik 2010)
+  if detached? [
+    set ticks-since-detached ticks-since-detached + 1
+    set coverage max list 0 (coverage - 0.005)
+    set color gray
+    if random-float 1 < pericyte-repopulation-rate [
+      set detached? false
+      set coverage 0.3
+      set ticks-since-detached 0
+    ]
+    stop
+  ]
+  ;; Gradual coverage rebuild for re-attached pericytes
+  set coverage min list 0.85 (coverage + 0.002)
+
+  let local-pdgf  [pdgf-level]  of patch-here
+  let local-ang2  [ang2-level]  of patch-here
+  set pdgfr-activation min list 1 (local-pdgf / 5)
+
+  ;; Ang-2 high → pericyte begins detaching
+  if local-ang2 > 5 and random-float 1 < (local-ang2 - 5) * 0.02 [
+    set detached? true
+    set coverage max list 0 (coverage - 0.1)
+  ]
+
+  ask patch-here [
+    set ang1-level    ang1-level    + [ang1-secretion] of myself * 0.5
+    set vegf-level    vegf-level    + [vegf-secretion] of myself
+    set mmp-level     mmp-level     + [mmp-secretion]  of myself
+    set ecm-integrity ecm-integrity + [laminin-synthesis] of myself * 0.01
+  ]
+  ;; TGF-β anti-inflammatory: reduces local TNF-α slightly
+  ask patch-here [ set tnfa-level max list 0 (tnfa-level - [tgfb-secretion] of myself * 0.1) ]
+
+  ;; RECOVERY MECH 7: Wnt/beta-catenin maintenance signalling
+  ;; Non-detached pericytes secrete Wnt continuously (Daneman 2009; Liebner 2008)
+  ask patch-here [ set wnt-level min list 10 (wnt-level + wnt-secretion-rate) ]
+
+  let local-no   [no-level]   of patch-here
+  let local-tnfa [tnfa-level] of patch-here
+  let local-il1b [il1b-level] of patch-here
+
+  ;; Contractile state: IL-1β and TNF-α constrict; NO dilates; thrombin retracts
+  let local-thrombin [thrombin-level] of patch-here
+  ifelse local-thrombin > 3 [
+    set contractile-state "retract"
+  ] [
+    ifelse local-no > 3 [
+      set contractile-state "dilate"
+    ] [
+      ifelse (local-tnfa > 5 or local-il1b > 4) [
+        set contractile-state "constrict"
+      ] [
+        set contractile-state "neutral"
+      ]
+    ]
+  ]
+
+  let state-val ifelse-value contractile-state = "dilate"   [1]
+               [ifelse-value contractile-state = "retract"  [-2]
+               [ifelse-value contractile-state = "neutral"  [0] [-1]]]
+  set capillary-diameter capillary-diameter + state-val * 0.005
+  set capillary-diameter max list 0.3 (min list 1.5 capillary-diameter)
+
+  set color ifelse-value contractile-state = "dilate"   [brown + 2]
+            [ifelse-value contractile-state = "retract"  [red + 2]
+            [ifelse-value contractile-state = "constrict" [brown - 2] [brown]]]
+end
+
+;; ============================================================
+;;  MICROGLIA STEP
+;; ============================================================
+
+to microglia-step
+  let local-tnfa [tnfa-level] of patch-here
+  let local-damp [damp-level]  of patch-here
+  let local-il1b [il1b-level]  of patch-here
+
+  ;; DAMPs activate microglia via TLR4 (trauma-specific priming)
+  let effective-signal max list local-tnfa (local-damp * 0.8 + local-il1b * 0.5)
+
+  ifelse effective-signal > damage-threshold [
+    set activation-state "M1"
+    set tnfa-output 0.8  set mmp-output 0.06  set phagocytic-rate 0.6
+  ] [
+    ifelse effective-signal > (damage-threshold * 0.5) [
+      set activation-state "M2"
+      set tnfa-output 0.1  set mmp-output 0.01  set phagocytic-rate 0.3
+    ] [
+      set activation-state "resting"
+      set tnfa-output 0  set mmp-output 0  set phagocytic-rate 0.1
+    ]
+  ]
+
+  if activation-state = "M1" [
+    ask patch-here [
+      set tnfa-level tnfa-level + [tnfa-output] of myself
+      set mmp-level  mmp-level  + [mmp-output]  of myself
+    ]
+  ]
+
+  ;; M1 microglia also contribute to NLRP3 priming (amplification loop)
+  if activation-state = "M1" [
+    ask patch-here [ set nlrp3-level min list 1 (nlrp3-level + 0.05) ]
+  ]
+
+  if activation-state = "resting" [
+    rt random 45 - random 45
+    fd 0.1
+    if pycor < 10 [ set ycor 10 ]
+  ]
+
+  set color ifelse-value activation-state = "M1" [red]
+            [ifelse-value activation-state = "M2" [violet + 2] [violet]]
+end
+
+;; ============================================================
+;;  PVM STEP
+;; ============================================================
+
+to pvm-step
+  let local-tnfa [tnfa-level] of patch-here
+  let local-il1b [il1b-level] of patch-here
+  ifelse local-tnfa > 4 or local-il1b > 3 [
+    set patrol-state "activated"
+    set tnfa-output 0.4
+    ask patch-here [ set tnfa-level tnfa-level + [tnfa-output] of myself ]
+  ] [
+    set patrol-state "patrolling"
+    set tnfa-output 0
+    rt random 20 - random 20
+    fd 0.05
+    if pycor < 7  [ set ycor 7  ]
+    if pycor > 10 [ set ycor 10 ]
+  ]
+  set color ifelse-value patrol-state = "activated" [magenta - 1] [magenta + 2]
+end
+
+;; ============================================================
+;;  BMEC STEP — core barrier agent (EXTENDED with trauma)
+;; ============================================================
+
+to bmec-step
+
+  ;; Skip if pyroptotic (cell is dead — no longer maintains barrier)
+  if activation-state = "pyroptotic" [
+    set color red + 2
+    ;; Pyroptotic BMECs release more DAMPs
+    ask patch-here [
+      set damp-level min list 15 (damp-level + 0.3)
+      set ros-level  min list 15 (ros-level  + 0.1)
+    ]
+    stop
+  ]
+  
+  
+
+  ;; Read local signals
+  let local-ang1     [ang1-level]     of patch-here
+  let local-ang2     [ang2-level]     of patch-here
+  let local-shh      [shh-level]      of patch-here
+  let local-tnfa     [tnfa-level]     of patch-here
+  let local-mmp      [mmp-level]      of patch-here
+  let local-wnt      [wnt-level]      of patch-here
+  let local-vegf     [vegf-level]     of patch-here
+  let local-thrombin [thrombin-level] of patch-here
+  let local-il1b     [il1b-level]     of patch-here
+  let local-ros      [ros-level]      of patch-here
+  let local-damp     [damp-level]     of patch-here
+
+  ;; ── Receptor activation ────────────────────────────────────
+  ;; Ang-2 competes with Ang-1 at Tie-2 (Kd ratio: Ang-2 weaker but more concentrated post-trauma)
+  let ang1-effective max list 0 (local-ang1 - local-ang2 * 0.7)
+  set tie2-activation  min list 1 (ang1-effective / 6)
+  set smo-activation   min list 1 (local-shh  / 5)
+  set tnfr1-activation min list 1 (local-tnfa / 2)
+  set par1-activation  min list 1 (local-thrombin / 2)   ;; NEW: PAR-1
+  set il1r-activation  min list 1 (local-il1b / 2)       ;; NEW: IL-1R1
+
+  ;; NF-kB (PAR-1, IL-1R, TNF-R1 all converge here)
+  set nfkb-activity min list 1 (par1-activation * 0.5 + il1r-activation * 0.5 + tnfr1-activation * 0.5)
+
+  ;; RECOVERY MECH 2: cAMP/Rac1 counter-regulatory signalling
+  ;; cAMP rises with PAR-1 activation, damps RhoA contraction term
+  ;; making single mechanical/thrombin insults self-limited (Birukova 2007/2014)
+  set camp-level min list 1 (camp-level + par1-activation * camp-activation-rate)
+  set camp-level max list 0 (camp-level * 0.97)
+
+  ;; ROS damage to claudin-5
+  set ros-damage min list 1 (ros-damage + local-ros * 0.008)
+  ;; Partial recovery of ROS damage when ROS is low , rate now tied to rate of inflammation recovery
+  if local-ros < 1 [ set ros-damage max list 0 (ros-damage - 0.001 * resolution-speed) ]
+
+  ;; ── Tight junction update ──────────────────────────────────
+  ;; RECOVERY MECH 4: claudin5-transcription-rate adds extra tj-up when elevated
+  let tj-up   (tie2-activation * 0.04)
+            + (smo-activation  * 0.03)
+            + ((local-wnt / 10) * 0.02)
+            + (0.01 * (claudin5-transcription-rate - 1.0))
+
+  ;; RECOVERY MECH 2: PAR-1 retraction damped by cAMP (1 - camp-level)
+  let tj-down (tnfr1-activation * 0.05)
+            + (local-mmp / 10  * 0.04)
+            + (ifelse-value local-vegf > 6 [(local-vegf - 6) / 10 * 0.02] [0])
+            + (par1-activation  * 0.06 * (1 - camp-level))
+            + (il1r-activation  * 0.05)
+            + (ros-damage       * 0.04)
+            + (nfkb-activity    * 0.02)
+
+  set tj-expression max list 0 (min list 1 (tj-expression + tj-up - tj-down))
+  set aj-integrity 0.7 * aj-integrity + 0.3 * tj-expression
+
+  ;; RECOVERY MECH 1: local Rho-flare junctional resealing
+  ;; Triggered when TJ drops; resolves in rho-flare-duration ticks
+  ;; (Stephenson et al. 2019; Chumki et al. 2022)
+  if tj-expression < last-tj-expression [
+    if not rho-flare-active? and random-float 1 < rho-flare-probability [
+      set rho-flare-active? true
+      set rho-flare-ticks-remaining rho-flare-duration
+      set rho-flare-count rho-flare-count + 1
+    ]
+  ]
+  if rho-flare-active? [
+    set tj-expression min list 1 (tj-expression + rho-flare-patch-rate)
+    set rho-flare-ticks-remaining rho-flare-ticks-remaining - 1
+    if rho-flare-ticks-remaining <= 0 [ set rho-flare-active? false ]
+  ]
+  set last-tj-expression tj-expression
+
+  ;; RECOVERY MECH 4: claudin-5 transcriptional overshoot
+  ;; Rises slowly above 1.0 while trauma signals present; cap 1.3
+  ;; Relaxes once trauma cleared (NCBI Bookshelf, TBI recovery lit.)
+  ifelse (local-damp > 0.5 or local-thrombin > 0.5 or trauma-active?) [
+    set claudin5-transcription-rate
+      min list 1.3 (claudin5-transcription-rate + claudin5-overshoot-rate)
+  ] [
+    if not trauma-active? and report-ticks-since-trauma > claudin5-relax-delay [
+      set claudin5-transcription-rate
+        claudin5-transcription-rate * 0.9995 + 1.0 * 0.0005
+    ]
+  ]
+
+  ;; WPB exocytosis — thrombin triggers Ang-2 release (NEW) ─
+  if par1-activation > 0.3 and wpb-content > 0 [
+    let wpb-released wpb-content * par1-activation * 0.15
+    set wpb-content max list 0 (wpb-content - wpb-released)
+    ;; Ang-2 deposited onto local blood-side patch
+    ask patch-here [ set ang2-level min list 15 (ang2-level + [wpb-released] of myself * 6) ]
+  ]
+  set wpb-content min list 1.0 (wpb-content + 0.0015)
+
+  ;; ICAM-1/VCAM-1 upregulation via NF-κB (NEW) ─────────────
+  let icam-up nfkb-activity * 0.1 + il1r-activation * 0.1
+  ask patch-here [ set icam1-level min list 15 (icam1-level + [icam-up] of myself) ]
+
+  ;; ── NLRP3 inflammasome priming (NEW) ────────────────────────
+  ;; DAMPs prime NLRP3; ROS and ATP provide Signal 2
+  if local-damp > nlrp3-priming-threshold [
+    let nlrp3-delta local-damp * 0.02 + local-ros * 0.01
+    ask patch-here [ set nlrp3-level min list 1 (nlrp3-level + [nlrp3-delta] of myself) ]
+  ]
+
+  ;; ── Pyroptosis check: high NLRP3 × caspase-1 (NEW) ─────────
+  let local-nlrp3 [nlrp3-level] of patch-here
+  if local-nlrp3 > 0.85 and random-float 1 < (local-nlrp3 - 0.85) * pyroptosis-sensitivity [
+    set activation-state "pyroptotic"
+    set bmec-pyroptosis-count bmec-pyroptosis-count + 1
+    ;; Mass release of IL-1β on pyroptosis
+    ask patch-here [ set il1b-level min list 15 (il1b-level + 5) ]
+    stop
+  ]
+
+  ;; ── Transporter activity ───────────────────────────────────
+  set pgp-activity  max list 0 (min list 1 (pgp-activity  - tnfr1-activation * 0.02 - il1r-activation * 0.015 + 0.005))
+  set bcrp-activity max list 0 (min list 1 (bcrp-activity - tnfr1-activation * 0.01 + 0.003))
+  set glut1-activity max list 0 (min list 1 (glut1-activity * 0.99 + 0.005))
+  set caveolae-rate max list 0 (min list 0.5 ((1 - tj-expression) * 0.3 + ros-damage * 0.15))  ;; ROS ↑ caveolae
+
+  ;; ── Permeability ───────────────────────────────────────────
+  
+
+  set permeability (1 - tj-expression) * 0.5
+               + caveolae-rate * 0.35
+               + (ifelse-value local-vegf > 5 [(local-vegf - 5) / 10 * 0.15] [0])
+               + ros-damage * 0.15                   ;; NEW: ROS-driven transcellular perm
+    ;; in bmec-step permeability calc, add:
+               + (local-mmp / 15) * 0.20     ;; MMP-driven paracellular leak, direct
+  set permeability max list 0 (min list 1 permeability)
+  ;if permeability < 1
+  ;  [set shape "square 2"]
+
+  ;; ── PDGF-B secretion ───────────────────────────────────────
+  ask patch-here [ set pdgf-level pdgf-level + 0.4 ]
+
+  ;; ── Visualisation ──────────────────────────────────────────
+  set activation-state ifelse-value activation-state = "pyroptotic" ["pyroptotic"]
+                       [ifelse-value nfkb-activity > 0.4 ["activated"] ["normal"]]
+  set color ifelse-value activation-state = "pyroptotic" [15]
+            [ifelse-value rho-flare-active? [yellow]
+            [ifelse-value activation-state = "activated"  [red]
+            [ifelse-value tj-expression > 0.7 [orange]
+            [ifelse-value tj-expression > 0.4 [orange + 2] [red - 1]]]]]
+end
+
+;; ============================================================
+;;  RECOVERY MECH 8 — BMEC repopulation (days-weeks)
+;;  Call from `go` AFTER `ask BMECs [ bmec-step ]`
+;; ============================================================
+
+to repopulate-bmecs
+  ask BMECs with [activation-state = "pyroptotic"] [
+
+    ;; --- neighbouring BMECs, then filter (turtle context inside `with`) ---
+    let neighbour-bmecs BMECs-on neighbors4
+    let healthy-neighbours neighbour-bmecs with
+          [activation-state != "pyroptotic" and tj-expression > 0.6]
+
+    ;; --- VEGF-gated proliferation probability ---
+    let local-vegf [vegf-level] of patch-here
+    let p bmec-replacement-rate * (1 + vegf-proliferation-gain * local-vegf)
+
+    ;; --- repopulate from a healthy neighbour ---
+    if any? healthy-neighbours and random-float 1 < p [
+      set activation-state "normal"
+      set tj-expression      0.2        ;; immature junctions — new vessels are leaky
+      set last-tj-expression 0.2        ;; else next tick reads as a TJ drop → spurious Rho-flare
+      set aj-integrity       0.2
+      set permeability       (1 - tj-expression) * 0.5
+      set claudin5-transcription-rate 1.0
+      set ros-damage 0
+      set camp-level 0
+      set wpb-content 1.0
+      set caveolae-rate 0.05
+      set rho-flare-active? false
+      set rho-flare-ticks-remaining 0
+      set nfkb-activity 0
+      set glut1-activity 0.80
+      set pgp-activity   0.85
+      set bcrp-activity  0.75
+      set color orange + 1
+      set bmec-repopulation-count bmec-repopulation-count + 1
+    ]
+  ]
+end
+
+;; ============================================================
+;;  LEUKOCYTE STEP (NEW)
+;; ============================================================
+
+to leukocyte-step   ;; leukocyte procedure
+  set age-ticks age-ticks + 1
+
+  ;; Transition: neutrophil → monocyte phenotype after ~50 ticks
+ ; if leuko-type = "neutrophil" and age-ticks > 50 [
+ ;   set leuko-type "monocyte"
+ ;   set color orange - 1
+ ;   set mmp-output 0.3
+ ;   set ros-output 0.2
+ ; ]
+
+  ifelse not transmigrated? [
+    ;; ── In blood: rolling and adhesion ───────────────────────
+    let local-icam [icam1-level] of patch-here
+    ifelse max list local-icam secondary-recruitment > leukocyte-adhesion-threshold 
+    [set leuko-state "adhered"
+     set color cyan
+     set rolling-counter rolling-counter + 1
+      ;; Attempt transmigration each tick after 15 minutes based on rolling-counter
+     if rolling-counter > 15
+      [
+        let local-perm mean [permeability] of BMECs-on patches with
+                     [pxcor = [pxcor] of myself and zone = "bmec"]
+      if local-perm = 0 [ set local-perm mean [permeability] of BMECs ]
+;; line ~986, replace:
+;;   if random-float 1 < (local-icam / 15) * (local-perm * 0.7)
+let cross-drive (max list local-icam secondary-recruitment) / 15
+if random-float 1 < cross-drive * (0.3 + local-perm * 0.7)   ;; 0.3 floor so a closed-but-inflamed barrier can still be breached
+        [
+        ;; Cross into parenchyma
+        set transmigrated? true
+        set leuko-state "parenchymal"
+        set color sky
+        set ycor 11
+ ;;       set total-leukocytes-in-cns total-leukocytes-in-cns + 1
+        ;; Transmigration damages TJ (neutrophil squeezing) and neutrophil MMP-9 released AT the junction
+        ask BMECs-on patches with [pxcor = [pxcor] of myself and zone = "bmec"] 
+        [
+          set tj-expression max list 0 (tj-expression - 0.05)
+          set mmp-level min list 15 (mmp-level + 2.0)  
+        ]
+       ]
+      ]
+    ] 
+    [
+      set leuko-state "rolling"
+      ;; Slow movement along blood zone
+      set color white
+      set xcor xcor + (random 3 - 1) * 0.3
+    ]
+  ] [
+    ;; ── In parenchyma: secrete MMP-9 and ROS ─────────────────
+    set leuko-state "parenchymal"
+    ask patch-here [
+      set mmp-level  min list 15 (mmp-level  + [mmp-output] of myself)
+      set ros-level  min list 15 (ros-level  + [ros-output] of myself)
+      set tnfa-level min list 15 (tnfa-level + [mmp-output] of myself * 0.3)  ;; neutrophil elastase → TNF
+    ]
+    ;; Random walk in parenchyma
+    rt ((random 45) - (random 45))                    ;; genuinely unbiased turn
+    fd 0.2
+    set ycor min list max-pycor (max list 10 ycor)    ;; clamp, cannot error
+  ]
+
+  ;; Leukocytes die after ~150 ticks
+  if age-ticks > 150 [ die ]
+end
+
+;; ============================================================
+;;  TRAUMA CASCADE (NEW — runs every tick when trauma-active?)NOTE Coded in reverse order so everything doesn't happen in 1 step
+;; ============================================================
+
+to run-trauma-cascade
+  ;; Calculate ticks since trauma onset
+  let ticks-since-trauma ticks - trauma-onset-tick
+
+  ;; ── Phase 4 (15+ ticks): ICAM-1 upregulation → leukocyte adhesion
+  ;; IL-1β and NF-κB drive ICAM-1; handled in bmec-step.
+  ;; Additional: ICAM-1 diffuses slightly into blood zone to attract leukocytes
+  if ticks-since-trauma >= 15 [
+    diffuse icam1-level 0.001
+  ]
+
+  ;; ── Phase 3 (10-60 ticks): NLRP3 → IL-1β production ────────
+  ;; Once NLRP3 is primed (Signal 1 from DAMPs), IL-1β is cleaved
+  if ticks-since-trauma >= 10 [
+    ask patches with [nlrp3-level > 0.5] [
+      ;; Caspase-1 cleaves pro-IL-1β proportional to NLRP3 activation
+      set il1b-level min list 15 (il1b-level + nlrp3-level * 0.25)
+    ]
+  ]
+  
+ ;; ---Phase 1-2: Thrombin: adds both Phase 1 and Phase 2 time periods, moved from only Phase 1 to represent persistence of thrombin
+  if ticks-since-trauma <= 30 
+  [ask patches with [is-trauma-site = true] 
+    [
+      ;; Thrombin from coagulation cascade
+      if zone = "blood" or zone = "bmec" 
+      [
+        set thrombin-level min list 15 (thrombin-level + trauma-severity * 0.5)
+      ]
+    ]
+  ]
+  
+  ;; ── Phase 2 (5-30 ticks): Thrombin → WPB exocytosis + DAMP spread
+  if ticks-since-trauma >= 5 and ticks-since-trauma <= 30 [
+    ;; Ang-2 released from WPB into the blood zone around trauma site
+    ask patches with [is-trauma-site = true and (zone = "blood" or zone = "bmec")] [
+      set ang2-level min list 15 (ang2-level + trauma-severity * 0.3)
+    ]
+    ;; DAMPs continue spreading from primary lesion
+    ask patches with [is-trauma-site = true] [
+      set damp-level min list 15 (damp-level + trauma-severity * 0.2)
+    ]
+  ]
+ 
+ 
+  
+  ;; ── Phase 1 (0-10 ticks): Primary mechanical injury ─────────
+  if ticks-since-trauma <= 10 [
+    ask patches with [is-trauma-site = true] [
+      set damp-level min list 15 (damp-level + trauma-severity * 0.8)
+      set ros-level  min list 15 (ros-level  + trauma-severity * 0.6)
+    ]
+    ;; Direct mechanical TJ disruption of BMECs at trauma site
+    ask BMECs with [is-trauma-site = true] [
+      set tj-expression max list 0 (tj-expression - trauma-severity * 0.08)
+      set ros-damage    min list 1 (ros-damage + trauma-severity * 0.05)
+    ]
+  ]      ;; ← this bracket is the whole bug
+  
+  ;; ── Trauma persists until toggle off ─────────────────────────
+  ;; If apply-trauma? is switched off mid-run, trauma-active? becomes false
+  if not apply-trauma? [
+    set trauma-active? false
+  ]
+end
+
+;; ============================================================
+;;  TRIGGER TRAUMA (button procedure) (NEW)
+;; ============================================================
+
+to trigger-trauma
+  ;; Mark trauma site patches based on trauma-location and trauma-radius
+  ;; trauma-location: "focal-left" | "focal-center" | "focal-right" | "diffuse"
+  ask patches [ set is-trauma-site false ]
+
+  ifelse trauma-location = "diffuse" [
+    ;; Diffuse injury: all BMEC and basement patches
+    ask patches with [zone = "bmec" or zone = "basement"] [
+      set is-trauma-site true
+    ]
+  ] [
+    ;; Focal injury at a specific x-column range
+    let cx ifelse-value trauma-location = "focal-left"   [min-pxcor + (max-pxcor - min-pxcor) / 4]
+           [ifelse-value trauma-location = "focal-right"  [min-pxcor + 3 * (max-pxcor - min-pxcor) / 4]
+           [0]]   ;; focal-center = 0
+    ask patches with [abs (pxcor - cx) <= trauma-radius] [
+      set is-trauma-site true
+    ]
+  ]
+
+  set trauma-active?    true
+  set trauma-onset-tick ticks
+  set apply-trauma?     true
+
+  ;; Immediate BMEC disruption at trauma site
+  ask BMECs with [is-trauma-site = true] [
+    set tj-expression max list 0 (tj-expression - trauma-severity * 0.25)
+    set activation-state "activated"
+    set wpb-content max list 0 (wpb-content - 0.3)  ;; Partial WPB loss immediately
+  ]
+end
+
+;; ============================================================
+;;  SPAWN LEUKOCYTES (NEW)
+;; ============================================================
+
+to spawn-leukocytes
+  ;; Leukocytes appear in blood zone when ICAM-1 is high
+  ;; Rate governed by leukocyte-recruitment-rate slider
+
+  ask patches with [zone = "blood"] [
+    let drive icam1-level + secondary-recruitment          ;; acute + delayed
+    if drive > leukocyte-adhesion-threshold
+       and random-float 1 < leukocyte-recruitment-rate * 0.01 * (drive / (drive + 5)) [
+      if count leukocytes-on neighbors < 2 [ sprout 1 [
+          set breed leukocytes
+          setxy pxcor (random 4)
+          set shape "circle"
+          set color white
+          set size 0.8
+          set leuko-type "rolling"
+          set leuko-state "rolling"
+          set rolling-counter 0
+          set mmp-output 0.05
+          set ros-output 0.4
+          set age-ticks 0
+          set transmigrated? false
+        ]
+        ]
+      ]
+    ]
+  
+end
+
+
+
+;; ============================================================
+;;  DIFFUSION OF CHEMICAL FIELDS (EXTENDED)
+;; ============================================================
+
+to diffuse-signals
+  diffuse ang1-level    0.20
+  diffuse shh-level     0.15
+  diffuse pdgf-level    0.15
+  diffuse tnfa-level    0.25
+  diffuse vegf-level    0.15
+  diffuse mmp-level     0.20
+  diffuse no-level      0.40
+  diffuse glucose-cnc   0.30
+  diffuse glutamate-cnc 0.35
+  diffuse wnt-level     0.05
+  ;; Trauma fields (NEW)
+  diffuse damp-level    0.22    ;; Moderate: HMGB1 is a large protein
+  diffuse ros-level     0.45    ;; Fast: small reactive molecules
+  diffuse thrombin-level 0.15   ;; Moderate: protease, consumed locally
+  diffuse ang2-level    0.18    ;; Moderate: glycoprotein
+  diffuse il1b-level    0.20    ;; Moderate: cytokine
+  diffuse icam1-level   0.10    ;; Low: membrane-anchored (gradient only)
+end
+
+;; ============================================================
+;;  SIGNAL DECAY AND ECM CLAMPING (EXTENDED)
+;; ============================================================
+
+to decay-signals
+  ask patches [
+    ;; Baseline signals
+    set ang1-level    max list 0 (ang1-level    * 0.88)
+    set shh-level     max list 0 (shh-level     * 0.90)
+    set pdgf-level    max list 0 (pdgf-level    * 0.85)
+    set tnfa-level     max list 0 (tnfa-level     * slowed 0.90)
+    set vegf-level    max list 0 (vegf-level    * 0.88)
+    ;; RECOVERY MECH 5: MMP-9 resolution via CypA pathway
+    ;; cypA-activity slider: higher = faster MMP clearance (apoE3-like)
+    ;; (apoE/TBI repair study PMC5885297)
+    
+    ;; faster tissue clearance so a modest leukocyte load doesn't saturate
+    set mmp-level mmp-level * (0.990 - cypA-activity * 0.010)   ;; t½ ~50–70 ticks
+    set no-level      max list 0 (no-level      * 0.75)
+    set glutamate-cnc max list 0 (glutamate-cnc * 0.80)
+
+    ;; Trauma signals (NEW)
+    set damp-level     max list 0 (damp-level     * slowed 0.88) ;; HMGB1 relatively stable
+    set ros-level      max list 0 (ros-level      * 0.72)   ;; ROS short half-life
+    set ang2-level     max list 0 (ang2-level     * slowed 0.90) ;; relatively stable
+    set icam1-level    max list 0 (icam1-level    * 0.995)
+    set nlrp3-level    max list 0 (nlrp3-level    * slowed 0.95)
+    set il1b-level     max list 0 (il1b-level     * slowed 0.84)
+    set thrombin-level max list 0 (thrombin-level * slowed 0.88)
+
+
+    ;; RECOVERY MECH 7: Wnt suppresses Ang-2 when above threshold
+    if wnt-level > wnt-ang2-suppression-threshold [
+      set ang2-level max list 0 (ang2-level - wnt-ang2-suppression-rate)
+    ]
+    set wnt-level max list 0 (wnt-level * 0.97)
+
+    ;; MMP degrades ECM
+    if zone = "basement" [
+      set ecm-integrity max list 0 (ecm-integrity - mmp-level * 0.005)
+    ]
+
+    ;; Clamp all signals
+    set ang1-level min list 15 ang1-level   set shh-level  min list 15 shh-level
+    set pdgf-level min list 15 pdgf-level   set tnfa-level min list 15 tnfa-level
+    set vegf-level min list 15 vegf-level   set mmp-level  min list 15 mmp-level
+    set no-level   min list 15 no-level     set glucose-cnc min list 100 (max list 0 glucose-cnc)
+    set damp-level  min list 15 damp-level   set ros-level   min list 15 ros-level
+    set thrombin-level min list 15 thrombin-level  set ang2-level min list 15 ang2-level
+    set il1b-level min list 15 il1b-level   set nlrp3-level min list 1 nlrp3-level
+    set icam1-level min list 15 icam1-level
+    set wnt-level   min list 10 wnt-level
+
+    ;; Glucose maintained in blood
+    if zone = "blood" [ set glucose-cnc max list 85 glucose-cnc ]
+  ]
+end
+
+to-report slowed [ k ]
+  report k ^ resolution-speed
+end
+
+;; ============================================================
+;;  ECM REPAIR
+;; ============================================================
+
+to repair-ecm
+  ask patches with [zone = "basement"] [
+    let repair sum [laminin-synthesis * coverage * (ifelse-value detached? [0] [1])] of pericytes-on neighbors
+    set ecm-integrity min list 1 (ecm-integrity + repair * 0.002)
+  ]
+end
+
+;; ============================================================
+;;  UPDATE OEDEMA INDEX (NEW)
+;; ============================================================
+
+to update-edema-index
+  ask patches [
+    ;; Vasogenic component: TJ loss + MMP + ROS
+ 
+    let local-tj-mean ifelse-value (any? BMECs-on neighbors with [zone = "bmec"])
+                  [mean [tj-expression] of BMECs-on neighbors with [zone = "bmec"]]
+                  [ ifelse-value any? BMECs [ mean [tj-expression] of BMECs ] [0.85] ]
+    
+    let vasogenic (1 - local-tj-mean) * 0.4
+                + mmp-level / 15 * 0.3
+                + ros-level / 15 * 0.15
+    ;; Cytotoxic component: ROS (AQP4 disruption) + glutamate excitotoxicity + NLRP3 gasdermin
+    let cytotoxic ros-level / 15 * 0.25
+               + glutamate-cnc / 15 * 0.2
+               + nlrp3-level * 0.15
+    set edema-index min list 1 (vasogenic + cytotoxic)
+  ]
+end
+
+;; ============================================================
+;;  GLUCOSE TRANSPORT (GLUT1)
+;; ============================================================
+
+to transport-glucose
+  let Jmax 0.5
+  let Km   30
+  ask BMECs [
+    if activation-state != "pyroptotic" [
+      let blood-patch one-of patches with [zone = "blood" and pxcor = [pxcor] of myself]
+      let cns-patch   one-of patches with [zone = "endfeet" and pxcor = [pxcor] of myself]
+      if blood-patch != nobody and cns-patch != nobody [
+        let C-blood [glucose-cnc] of blood-patch
+        let C-cns   [glucose-cnc] of cns-patch
+        let flux max list 0 (Jmax * glut1-activity * (C-blood - C-cns) / (Km + C-blood))
+        ask blood-patch [ set glucose-cnc max list 0 (glucose-cnc - flux) ]
+        ask cns-patch   [ set glucose-cnc min list 100 (glucose-cnc + flux) ]
+        set glucose-flux flux
+      ]
+    ]
+  ]
+end
+
+;; ============================================================
+;;  EFFLUX TRANSPORT (P-gp, BCRP)
+;; ============================================================
+
+to efflux-transport
+  ask BMECs [
+    if activation-state != "pyroptotic" [
+      let cns-patch one-of patches with [zone = "parenchyma" and pxcor = [pxcor] of myself]
+      if cns-patch != nobody [
+        let glut-cleared [glutamate-cnc] of cns-patch * 0.15
+        ask cns-patch [ set glutamate-cnc max list 0 (glutamate-cnc - glut-cleared) ]
+        set efflux-flux (pgp-activity + bcrp-activity) / 2
+      ]
+    ]
+  ]
+end
+
+;; ============================================================
+;;  TRACER / MOLECULE MOVEMENT
+;; ============================================================
+
+to move-tracers
+  ask molecules [
+    let current-zone [zone] of patch-here
+
+    ;; ── BLOOD: random walk ────────────────────────────────────
+    if current-zone = "blood" [
+      rt random 45
+      lt random 45
+      fd 0.1
+    ]
+
+    ;; ── BMEC / BASEMENT: the barrier, crossed in either direction ──
+    if current-zone = "bmec" or current-zone = "basement" [
+      let p-para column-permeability pxcor
+
+      ifelse not crossed-bmec [
+        ;; ---- LUMINAL → ABLUMINAL (influx) ----
+        ifelse random-float 1 < p-para [
+          set ycor 8
+          set heading 0
+          set crossed-bmec true
+          if mol-type = "tracer" [ set total-tracer-crossed total-tracer-crossed + 1 ]
+        ] [
+          set ycor 4 - random-float 0.5                ;; rejected → back into blood
+          set heading 180
+        ]
+      ] [
+        ;; ---- ABLUMINAL → LUMINAL (efflux / clearance) ----
+        ;; Paracellular leak-back, plus active P-gp/BCRP pumping for drugs
+        let p-out p-para
+        if mol-type = "drug" [ set p-out p-out + (column-efflux pxcor) * 0.3 ]
+
+        ifelse random-float 1 < p-out [
+          set ycor 4 - random-float 0.5                ;; cleared back to blood
+          set heading 180
+          set crossed-bmec false
+          if mol-type = "tracer" [ set total-tracer-cleared total-tracer-cleared + 1 ]
+        ] [
+          set ycor 8                                   ;; rejected → stays in CNS
+          set heading 0
+        ]
+      ]
+    ]
+
+    ;; ── ENDFEET / PARENCHYMA: free walk, no floor ─────────────
+    if current-zone = "endfeet" or current-zone = "parenchyma" [
+      rt ((random 30) - (random 30))
+      fd 0.15
+      set ycor min list max-pycor ycor                 ;; ceiling only; can now descend to the barrier
+    ]
+
+    if mol-type = "glucose" and random 100 < 5 [ die ]
+  ]
+end
+;;===============================================================
+;; PERMEABILITY/EFFLUX FIXES
+;;===============================================================
+
+;; molecule-context reporter
+to-report local-permeability
+  let col-bmecs BMECs with [pxcor = [pxcor] of myself]
+  if any? col-bmecs [ report mean [permeability] of col-bmecs ]
+  if any? BMECs     [ report mean [permeability] of BMECs ]
+  report 0
+end
+
+;; Mean paracellular permeability of the BMEC(s) in one column.
+;; Falls back to the whole monolayer, then to 0. Never errors on an empty agentset.
+to-report column-permeability [ col ]
+  let col-bmecs BMECs with [pxcor = col]
+  if any? col-bmecs [ report mean [permeability] of col-bmecs ]
+  if any? BMECs     [ report mean [permeability] of BMECs ]
+  report 0
+end
+
+;; Mean active efflux capacity (P-gp + BCRP) in one column. Pyroptotic BMECs don't pump.
+to-report column-efflux [ col ]
+  let col-bmecs BMECs with [pxcor = col and activation-state != "pyroptotic"]
+  if any? col-bmecs [ report mean [ (pgp-activity + bcrp-activity) / 2 ] of col-bmecs ]
+  report 0
+end
+
+to-report bmec-layer-mmp
+  report mean [mmp-level] of patches with [zone = "bmec"]
+end
+
+;; ============================================================
+;;  LEGACY PERTURBATION PROCEDURES (kept for backward compatibility)
+;; ============================================================
+
+to apply-inflammation
+  let inflamed-patch one-of patches with [zone = "parenchyma"]
+  if inflamed-patch != nobody [
+    ask inflamed-patch [ set tnfa-level min list 15 (tnfa-level + inflammation-strength * 0.5) ]
+  ]
+  ask microglia with [activation-state = "resting" and random 10 < 2] [
+    set activation-state "M1"
+  ]
+end
+
+to apply-ecm-injury
+  let injured-patch one-of patches with [zone = "basement"]
+  if injured-patch != nobody [
+    ask injured-patch [
+      set ecm-integrity max list 0 (ecm-integrity - injury-strength * 0.05)
+      set mmp-level min list 15 (mmp-level + injury-strength * 0.3)
+    ]
+  ]
+end
+
+;; ============================================================
+;;  PATCH COLOUR RENDERING (EXTENDED)
+;; ============================================================
+
+to color-patches
+  ask patches [
+    if color-mode = "Zone" [
+      color-patch-by-zone
+      if zone = "basement" [ set pcolor 36 - (1 - ecm-integrity) * 6 ]
+      ;; Trauma sites pulsed slightly darker
+      if is-trauma-site and trauma-active? [ set pcolor pcolor - 2 ]
+    ]
+    if color-mode = "TJ Expression" [
+      if zone = "bmec" [
+        let local-tj mean [tj-expression] of BMECs-on patches with [pxcor = [pxcor] of myself and zone = "bmec"]
+        set pcolor scale-color orange local-tj 0 1
+      ]
+      if zone != "bmec" [ color-patch-by-zone ]
+    ]
+    if color-mode = "TNF-a Signal"  [ set pcolor scale-color red    tnfa-level 0 1 ]
+    if color-mode = "Ang-1 Signal"  [ set pcolor scale-color green  ang1-level 0 10 ]
+    if color-mode = "NO / Coupling" [ set pcolor scale-color yellow no-level   0  8 ]
+    if color-mode = "Glucose"       [ set pcolor scale-color blue   glucose-cnc 0 100 ]
+    if color-mode = "MMP / ECM" [
+      ifelse zone = "basement"
+        [ set pcolor scale-color brown ecm-integrity 0 1 ]
+        [ set pcolor scale-color red   mmp-level     0 10 ]
+    ]
+    if color-mode = "VEGF"          [ set pcolor scale-color lime  vegf-level  0 10 ]
+    ;; NEW trauma colour modes
+    if color-mode = "ROS / Oxidative" [ set pcolor scale-color red ros-level  0 10 ]
+    if color-mode = "DAMPs"         [ set pcolor scale-color magenta damp-level 0 10 ]
+    if color-mode = "IL-1b / NLRP3" [
+      set pcolor scale-color red (il1b-level + nlrp3-level * 10) 0 15
+    ]
+    if color-mode = "Thrombin / Ang-2" [
+      set pcolor scale-color orange (thrombin-level + ang2-level) 0 20
+    ]
+    if color-mode = "ICAM-1 / Leukocytes" [ set pcolor scale-color pink icam1-level 0 10 ]
+    if color-mode = "Edema Index" [
+      set pcolor scale-color violet edema-index 0 1
+    ]
+    ;; Recovery colour modes
+    if color-mode = "Wnt / Maintenance" [ set pcolor scale-color green wnt-level 0 10 ]
+    if color-mode = "Recovery cAMP" [
+      if zone = "bmec" [
+        let local-camp mean [camp-level] of BMECs-on patches with [pxcor = [pxcor] of myself and zone = "bmec"]
+        set pcolor scale-color sky local-camp 0 1
+      ]
+      if zone != "bmec" [ color-patch-by-zone ]
+    ]
+  ]
+end
+
+;; ============================================================
+;;  GLOBAL MONITORS (EXTENDED)
+;; ============================================================
+
+to update-globals
+  set mean-tj-expression
+    ifelse-value any? BMECs [ mean [tj-expression] of BMECs ] [0]
+  set mean-permeability
+    ifelse-value any? BMECs [ mean [permeability] of BMECs ] [0]
+  set mean-glucose-cnc-parenchyma
+    ifelse-value any? patches with [zone = "parenchyma"]
+      [ mean [glucose-cnc] of patches with [zone = "parenchyma"] ] [0]
+  set ecm-mean-integrity
+    ifelse-value any? patches with [zone = "basement"]
+      [ mean [ecm-integrity] of patches with [zone = "basement"] ] [0]
+  set inflammatory-index
+    ifelse-value any? patches [ mean [tnfa-level] of patches ] [0]
+  set neurovascular-coupling-index
+    ifelse-value any? patches with [zone = "parenchyma"]
+      [ mean [no-level] of patches with [zone = "parenchyma"] ] [0]
+  ;; Trauma monitors (NEW)
+  set mean-edema-index
+    ifelse-value any? patches [ mean [edema-index] of patches ] [0]
+  set mean-ros-level
+    ifelse-value any? patches with [zone = "bmec"]
+      [ mean [ros-level] of patches with [zone = "bmec"] ] [0]
+  set mean-il1b-level
+    ifelse-value any? patches [ mean [il1b-level] of patches ] [0]
+  set ang2-ang1-ratio
+    ifelse-value (mean [ang1-level] of patches) > 0
+      [ (mean [ang2-level] of patches) / (mean [ang1-level] of patches) ] [0]
+  ;; Recovery monitors
+  set mean-camp-level
+    ifelse-value any? BMECs [ mean [camp-level] of BMECs ] [0]
+  set mean-claudin5-overshoot
+    ifelse-value any? BMECs [ mean [claudin5-transcription-rate] of BMECs ] [1.0]
+  set mean-pericyte-coverage
+    ifelse-value any? pericytes [ mean [coverage] of pericytes ] [0]
+  set detached-pericyte-count count pericytes with [detached?]
+  
+  set total-TNFa sum [TNFa-level] of patches
+  set total-IL1b sum [IL1b-level] of patches
+  set total-DAMP sum [DAMP-level] of patches
+  set total-MMP sum [MMP-level] of patches
+  set CNS-tracer count molecules with [crossed-bmec and mol-type = "tracer"]
+  set total-leukocytes-in-cns count leukocytes with [leuko-state = "parenchymal"]
+  set NO-parenchyma mean [no-level] of patches with [zone = "parenchyma"]
+end
+
+;; ============================================================
+;;  REPORTERS
+;; ============================================================
+
+to-report report-mean-tj          report mean-tj-expression end
+to-report report-mean-perm        report mean-permeability end
+to-report report-mean-glucose-parenchyma report mean-glucose-cnc-parenchyma end
+to-report report-ecm-integrity    report ecm-mean-integrity end
+to-report report-inflammatory-index report inflammatory-index end
+to-report report-nvc-index        report neurovascular-coupling-index end
+to-report report-capillary-diameter report capillary-diameter end
+to-report report-pgp              ifelse any? BMECs [ report mean [pgp-activity] of BMECs ] [ report 0 ] end
+to-report report-edema-index      report mean-edema-index end
+to-report report-ros              report mean-ros-level end
+to-report report-il1b             report mean-il1b-level end
+to-report report-ang2-ang1-ratio  report ang2-ang1-ratio end
+to-report report-leukocytes-cns   report total-leukocytes-in-cns end
+to-report report-pyroptosis-count report bmec-pyroptosis-count end ;; cumulative deaths
+to-report report-ticks-since-trauma
+  ifelse trauma-onset-tick >= 0
+    [ report ticks - trauma-onset-tick ]
+    [ report 0 ]
+end
+
+;; --- NEW (Recovery Mech 8) ---
+to-report report-dead-bmecs
+  report count BMECs with [activation-state = "pyroptotic"]
+end
+
+to-report report-live-tj
+  let live BMECs with [activation-state != "pyroptotic"]
+  report ifelse-value any? live [ mean [tj-expression] of live ] [0]
+end
+
+to-report report-repopulation-count
+  report bmec-repopulation-count
+end
+
+
+;; Recovery reporters (Sec 2.1.1)
+to-report report-camp-level         report mean-camp-level end
+to-report report-claudin5-overshoot report mean-claudin5-overshoot end
+to-report report-rho-flare-count    report rho-flare-count end
+to-report report-pericyte-coverage  report mean-pericyte-coverage end
+to-report report-detached-pericytes report detached-pericyte-count end
+
+;; ============================================================
+;;  USER COMMANDS: ADD TRACERS / RESET
+;; ============================================================
+
+to add-tracer
+  create-molecules 20 [
+    setxy random-xcor (random 4)
+    set shape "circle"  set color pink  set size 0.5
+    set mol-type "tracer"  set crossed-bmec false
+  ]
+end
+
+to add-glucose-bolus
+  create-molecules 15 [
+    setxy random-xcor (random 4)
+    set shape "circle"  set color turquoise  set size 0.4
+    set mol-type "glucose"  set crossed-bmec false
+  ]
+end
+
+to add-drug
+  create-molecules 10 [
+    setxy random-xcor (random 4)
+    set shape "circle"  set color violet - 1  set size 0.5
+    set mol-type "drug"  set crossed-bmec false
+  ]
+end
+
+to reset-inflammation
+  ask patches [ set tnfa-level 0  set mmp-level 0 ]
+  ask microglia [ set activation-state "resting"  set tnfa-output 0  set mmp-output 0 ]
+  ask pvms      [ set patrol-state "patrolling"   set tnfa-output 0 ]
+end
+
+to reset-ecm
+  ask patches with [zone = "basement"] [ set ecm-integrity 1.0 ]
+end
+
+to reset-trauma
+  ;; Clear all trauma signals and state
+  set trauma-active? false
+  set trauma-onset-tick -1
+  set total-leukocytes-in-cns 0
+  set bmec-pyroptosis-count 0
+  set BMEC-repopulation-count 0
+  set secondary-recruitment 0
+  set last-necrotic-count 0
+  set injury-memory 0
+  ask patches [
+    set damp-level 0  set ros-level 0  set thrombin-level 0
+    set ang2-level 0  set il1b-level 0  set nlrp3-level 0
+    set icam1-level 0  set edema-index 0
+    set is-trauma-site false
+  ]
+  set rho-flare-count 0
+  ask BMECs [
+    set par1-activation 0  set il1r-activation 0
+    set nfkb-activity 0  set ros-damage 0
+    set wpb-content 1.0
+    set activation-state "normal"
+    set tj-expression min list 1 (tj-expression + 0.2)
+    ;; Recovery state reset
+    set rho-flare-active? false
+    set rho-flare-ticks-remaining 0
+    set camp-level 0
+    set last-tj-expression tj-expression
+  ]
+  ask pericytes [
+    set detached? false
+    set coverage 0.85
+    set ticks-since-detached 0
+  ]
+  ask leukocytes [ die ]
+end]]></code>
+  <widgets>
+    <view x="565" wrappingAllowedX="true" y="15" frameRate="30.0" minPycor="0" height="225" showTickCounter="true" patchSize="13.0" fontSize="10" wrappingAllowedY="false" width="434" tickCounterLabel="ticks" maxPycor="16" updateMode="0" maxPxcor="16" minPxcor="-16"></view>
+    <button x="5" y="105" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="100">trigger-trauma</button>
+    <slider x="340" step="0.01" y="10" max="10" width="215" display="leukocyte-adhesion-threshold" height="50" min="0" direction="Horizontal" default="0.01" variable="leukocyte-adhesion-threshold"></slider>
+    <slider x="340" step="1" y="65" max="5" width="215" display="leukocyte-recruitment-rate" height="50" min="0" direction="Horizontal" default="1.0" variable="leukocyte-recruitment-rate"></slider>
+    <button x="5" y="150" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="90">reset-trauma</button>
+    <chooser x="340" y="120" height="60" variable="color-mode" current="0" width="215" display="color-mode">
+      <choice type="string" value="Zone"></choice>
+      <choice type="string" value="TJ Expression"></choice>
+      <choice type="string" value="TNF-a Signal"></choice>
+      <choice type="string" value="Ang-1 Signal"></choice>
+      <choice type="string" value="NO/Coupling"></choice>
+      <choice type="string" value="Glucose"></choice>
+      <choice type="string" value="MMP/ECM"></choice>
+      <choice type="string" value="VEGF"></choice>
+      <choice type="string" value="ROS/Oxidative"></choice>
+      <choice type="string" value="DAMPs"></choice>
+      <choice type="string" value="IL-1b/NLRP3"></choice>
+      <choice type="string" value="Thrombin/Ang-2"></choice>
+      <choice type="string" value="ICAM-1/Leukocytes"></choice>
+      <choice type="string" value="Edema Index"></choice>
+      <choice type="string" value="Wnt / Maintenance"></choice>
+      <choice type="string" value="Recovery cAMP"></choice>
+    </chooser>
+    <monitor x="345" precision="17" y="185" height="60" fontSize="11" width="100" display="Mean TJ Expression">mean [tj-expression] of BMECs</monitor>
+    <monitor x="345" precision="17" y="250" height="60" fontSize="11" width="100" display="Mean Permeability">mean [permeability] of BMECs</monitor>
+    <monitor x="450" precision="17" y="185" height="60" fontSize="11" width="100" display="Glucose (Parenchyma)">mean [glucose-cnc] of patches with [zone = "parenchyma"]</monitor>
+    <monitor x="450" precision="17" y="250" height="60" fontSize="11" width="100" display="ECM Integrity">mean [ecm-integrity] of patches with [zone = "parenchyma"]</monitor>
+    <monitor x="345" precision="17" y="315" height="60" fontSize="11" width="100" display="TNFa Level">mean [tnfa-level] of patches</monitor>
+    <monitor x="450" precision="17" y="315" height="60" fontSize="11" width="100" display="NO Parenchyma">mean [no-level] of patches with [zone = "parenchyma"]</monitor>
+    <monitor x="345" precision="17" y="380" height="60" fontSize="11" width="100" display="Capillary Diameter">capillary-diameter</monitor>
+    <monitor x="345" precision="17" y="445" height="60" fontSize="11" width="100" display="Mean P-gp Activity">mean [pgp-activity] of BMECs</monitor>
+    <monitor x="450" precision="17" y="445" height="60" fontSize="11" width="100" display="Edema Index">mean [edema-index] of patches</monitor>
+    <monitor x="350" precision="17" y="510" height="60" fontSize="11" width="100" display="ROS Level BMEC Zone">mean [ros-level] of patches with [zone = "BMEC"]</monitor>
+    <monitor x="450" precision="17" y="510" height="60" fontSize="11" width="100" display="IL-1b Level">mean [il1b-level] of patches</monitor>
+    <slider x="345" step="0.05" y="585" max="1" width="205" display="rho-flare-probability" height="50" min="0" direction="Horizontal" default="0.4" variable="rho-flare-probability"></slider>
+    <slider x="345" step="1" y="640" max="15" width="205" display="rho-flare-duration" height="50" min="1" direction="Horizontal" default="5.0" variable="rho-flare-duration"></slider>
+    <slider x="345" step="0.005" y="695" max="0.1" width="205" display="rho-flare-patch-rate" height="50" min="0" direction="Horizontal" default="0.03" variable="rho-flare-patch-rate"></slider>
+    <slider x="345" step="0.005" y="750" max="0.1" width="205" display="camp-activation-rate" height="50" min="0" direction="Horizontal" default="0.02" variable="camp-activation-rate"></slider>
+    <slider x="345" step="0.05" y="805" max="1" width="205" display="cypA-activity" height="50" min="0" direction="Horizontal" default="0.5" variable="cypA-activity"></slider>
+    <slider x="345" step="0.002" y="860" max="0.05" width="205" display="pericyte-repopulation-rate" height="50" min="0" direction="Horizontal" default="0.01" variable="pericyte-repopulation-rate"></slider>
+    <slider x="345" step="0.01" y="915" max="0.2" width="205" display="wnt-secretion-rate" height="50" min="0" direction="Horizontal" default="0.05" variable="wnt-secretion-rate"></slider>
+    <slider x="345" step="0.5" y="970" max="10" width="205" display="wnt-ang2-suppression-threshold" height="50" min="0" direction="Horizontal" default="5.0" variable="wnt-ang2-suppression-threshold"></slider>
+    <slider x="345" step="0.005" y="1025" max="0.1" width="205" display="wnt-ang2-suppression-rate" height="50" min="0" direction="Horizontal" default="0.02" variable="wnt-ang2-suppression-rate"></slider>
+    <slider x="345" step="0.0001" y="1080" max="0.005" width="205" display="claudin5-overshoot-rate" height="50" min="0" direction="Horizontal" default="0.001" variable="claudin5-overshoot-rate"></slider>
+    <slider x="345" step="100" y="1135" max="5000" width="205" display="claudin5-relax-delay" height="50" min="0" direction="Horizontal" default="1500.0" variable="claudin5-relax-delay"></slider>
+    <monitor x="555" precision="3" y="585" height="60" fontSize="11" width="150" display="cAMP Level (BMEC)">report-camp-level</monitor>
+    <monitor x="555" precision="3" y="650" height="60" fontSize="11" width="150" display="Claudin-5 Overshoot">report-claudin5-overshoot</monitor>
+    <monitor x="555" precision="3" y="715" height="60" fontSize="11" width="150" display="Rho-Flare Events">report-rho-flare-count</monitor>
+    <monitor x="555" precision="3" y="780" height="60" fontSize="11" width="150" display="Pericyte Coverage">report-pericyte-coverage</monitor>
+    <monitor x="555" precision="3" y="845" height="60" fontSize="11" width="150" display="Detached Pericytes">report-detached-pericytes</monitor>
+    <monitor x="560" precision="1" y="250" height="60" fontSize="11" width="100" display="Minutes">Minutes</monitor>
+    <monitor x="670" precision="1" y="250" height="60" fontSize="11" width="100" display="Hours">Hours</monitor>
+    <plot x="1015" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="Mean TJ Integrity" y="15" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="185" xAxis="Minutes" display="Mean TJ Integrity">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot mean-tj-expression</update>
+      </pen>
+    </plot>
+    <plot x="1015" autoPlotX="true" yMax="1.0" autoPlotY="true" yAxis="Mean Permeability" y="195" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="185" xAxis="Minutes" display="Mean Permeability BMECs">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-5298144" legend="true">
+        <setup></setup>
+        <update>plot mean-permeability</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="pen-1" color="-14070903" legend="true">
+        <setup></setup>
+        <update>plot report-live-tj</update>
+      </pen>
+    </plot>
+    <plot x="1205" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="ICAM1" y="15" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="190" xAxis="Minutes" display="ICAM1-Level">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot sum [icam1-level] of patches</update>
+      </pen>
+    </plot>
+    <plot x="1210" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="MMP" y="195" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="185" xAxis="Minutes" display="MMP-Level Total and BMEC">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-5298144" legend="true">
+        <setup></setup>
+        <update>plot total-MMP</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="pen-1" color="-14070903" legend="true">
+        <setup></setup>
+        <update>plot bmec-layer-mmp</update>
+      </pen>
+    </plot>
+    <monitor x="560" precision="17" y="315" height="60" fontSize="11" width="100" display="Ang-2/Ang-1 Ratio">mean [ang2-level] of patches / mean [ang1-level] of patches</monitor>
+    <monitor x="560" precision="17" y="445" height="60" fontSize="11" width="100" display="Active Leukocytes">count leukocytes</monitor>
+    <monitor x="560" precision="17" y="510" height="60" fontSize="11" width="100" display="Total MMP">[mmp-level] of patches</monitor>
+    <plot x="810" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="TNFa" y="245" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="195" xAxis="Minutes" display="TNFa">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot total-TNFa</update>
+      </pen>
+    </plot>
+    <plot x="810" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="IL1b" y="425" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="195" xAxis="Minutes" display="IL1b">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot total-IL1b</update>
+      </pen>
+    </plot>
+    <plot x="1210" autoPlotX="true" yMax="0.1" autoPlotY="true" yAxis="Edema Index" y="375" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="185" xAxis="Minutes" display="Edema Index">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot mean-edema-index</update>
+      </pen>
+    </plot>
+    <plot x="1015" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="DAMP" y="375" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="185" xAxis="Minutes" display="DAMP">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot total-DAMP</update>
+      </pen>
+    </plot>
+    <plot x="1015" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="CNS Tracer" y="555" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="190" xAxis="Minutes" display="CNS Tracer">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot CNS-tracer</update>
+      </pen>
+    </plot>
+    <button x="10" y="15" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="55">setup</button>
+    <button x="5" y="195" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="80">add-tracer
+</button>
+    <button x="5" y="285" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="95" display="Glucose bolus">add-glucose-bolus
+</button>
+    <button x="5" y="240" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="70">add-drug
+</button>
+    <switch x="10" y="425" height="40" on="true" variable="apply-trauma?" width="115" display="apply-trauma?"></switch>
+    <switch x="10" y="380" height="40" on="false" variable="apply-injury?" width="115" display="apply-injury?"></switch>
+    <switch x="10" y="335" height="40" on="false" variable="apply-inflammation?" width="115" display="apply-inflammation?"></switch>
+    <slider x="130" step="1" y="10" max="500" width="205" display="burn-in-ticks" height="50" min="0" direction="Horizontal" default="200.0" variable="burn-in-ticks"></slider>
+    <slider x="130" step="0.1" y="115" max="1" width="205" display="neuronal-activity" height="50" min="0" direction="Horizontal" default="0.5" variable="neuronal-activity"></slider>
+    <slider x="130" step="0.1" y="620" max="1" width="205" display="pyroptosis-sensitivity" height="50" min="0" direction="Horizontal" default="0.1" variable="pyroptosis-sensitivity"></slider>
+    <chooser x="130" y="500" height="60" variable="trauma-location" current="3" width="205" display="trauma-location">
+      <choice type="string" value="focal-center"></choice>
+      <choice type="string" value="focal-left"></choice>
+      <choice type="string" value="focal-right"></choice>
+      <choice type="string" value="diffuse"></choice>
+    </chooser>
+    <slider x="130" step="1" y="445" max="20" width="205" display="trauma-radius" height="50" min="0" direction="Horizontal" default="20.0" variable="trauma-radius"></slider>
+    <slider x="130" step="0.05" y="390" max="1" width="205" display="trauma-severity" height="50" min="0" direction="Horizontal" default="0.6" variable="trauma-severity"></slider>
+    <slider x="130" step="0.1" y="335" max="10" width="205" display="injury-strength" height="50" min="0" direction="Horizontal" default="10.0" variable="injury-strength"></slider>
+    <slider x="130" step="0.1" y="280" max="10" width="205" display="inflammation-strength" height="50" min="0" direction="Horizontal" default="10.0" variable="inflammation-strength"></slider>
+    <slider x="130" step="1" y="225" max="30" width="205" display="initial-neurons" height="50" min="5" direction="Horizontal" default="15.0" variable="initial-neurons"></slider>
+    <slider x="130" step="1" y="170" max="20" width="205" display="initial-microglia" height="50" min="0" direction="Horizontal" default="8.0" variable="initial-microglia"></slider>
+    <slider x="130" step="0.5" y="565" max="8" width="205" display="nlrp3-priming-threshold" height="50" min="0" direction="Horizontal" default="1.0" variable="nlrp3-priming-threshold"></slider>
+    <slider x="130" step="0.1" y="60" max="2.0" width="205" display="resolution-speed" height="50" min="0.2" direction="Horizontal" default="0.5" variable="resolution-speed"></slider>
+    <slider x="130" step="0.5" y="675" max="20" width="205" display="BMEC-replacement-percent-per-day" height="50" min="0" direction="Horizontal" default="10.0" variable="BMEC-replacement-percent-per-day"></slider>
+    <monitor x="450" precision="17" y="380" height="60" fontSize="11" width="100" display="Live BMECs">count BMECs with [activation-state != "pyroptotic"]</monitor>
+    <slider x="130" step="0.5" y="730" max="20" width="205" display="VEGF-proliferation-gain" height="50" min="0" direction="Horizontal" default="6.0" variable="VEGF-proliferation-gain"></slider>
+    <monitor x="665" precision="17" y="445" height="60" fontSize="11" width="100" display="PMN Migrate">total-leukocytes-in-cns</monitor>
+    <monitor x="665" precision="3" y="510" height="60" fontSize="11" width="100" display="ICAM-1">[icam1-level] of patches</monitor>
+    <monitor x="560" precision="1" y="380" height="60" fontSize="11" width="100" display="BMEC Pyroptosis Count">count BMECs with [activation-state = "pyroptotic"]</monitor>
+    <monitor x="670" precision="17" y="315" height="60" fontSize="11" width="100" display="Detached Pericytes">count pericytes with [detached? = true]</monitor>
+    <monitor x="665" precision="1" y="380" height="60" fontSize="11" width="100" display="Repop BMECs">bmec-repopulation-count</monitor>
+    <plot x="810" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="total-leukocytes-in-cns" y="605" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="195" xAxis="minutes" display="total-leukocytes-in-cns">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot total-leukocytes-in-cns</update>
+      </pen>
+    </plot>
+    <plot x="1015" autoPlotX="true" yMax="10.0" autoPlotY="true" yAxis="secondary-recruitment" y="735" xMin="0.0" height="175" legend="false" xMax="10.0" yMin="0.0" width="190" xAxis="Minutes" display="secondary-recruitment">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="default" color="-16777216" legend="true">
+        <setup></setup>
+        <update>plot secondary-recruitment</update>
+      </pen>
+    </plot>
+    <button x="10" y="60" height="40" disableUntilTicks="false" forever="true" kind="Observer" width="55">go</button>
+  </widgets>
+  <info><![CDATA[## WHAT IS IT?
+
+This is an agent-based model (ABM) of the blood-brain barrier (BBB) and the surrounding neurovascular unit (NVU). It simulates, in a single 2D cross-section through a brain capillary, how the barrier is maintained under healthy conditions, how it breaks down after tissue trauma, and how it recovers over the following hours to weeks.
+
+The model reproduces several hallmark features of BBB injury and repair documented in the traumatic-brain-injury (TBI) and stroke literature: acute tight-junction collapse, cytotoxic and vasogenic edema, an inflammatory cascade with leukocyte recruitment, irreversible loss of endothelial cells at high injury severity, a characteristic two-phase (biphasic) opening of the barrier, and staged recovery driven by eight distinct biological mechanisms operating on timescales from minutes to weeks [1, 3, 5].
+
+The intended uses are to explore how injury severity determines whether the barrier recovers completely or is left with a permanent deficit, to see how the timing of different repair mechanisms interacts, and to test how pharmacological or genetic manipulations (represented by parameter changes) alter the recovery trajectory.
+
+Time is calibrated so that **1 tick = 1 minute**. A full 14-day simulation is therefore 20,160 ticks.
+
+---
+
+## SPATIAL LAYOUT
+
+The world is 33 patches wide (pxcor -16 to 16) and spans y = 0 to 16, wrapping horizontally so the left and right edges are continuous. Moving from bottom to top, the patches are organised into biological zones:
+
+- Blood lumen (vascular space), the bottom rows.
+- The BMEC layer: a single row of 33 brain microvascular endothelial cells, one per column, at y = 5. This row is the barrier itself.
+- Basement membrane / pericyte layer, just above the endothelium.
+- Astrocyte endfeet layer.
+- CNS parenchyma (neurons, microglia, perivascular macrophages, and leukocytes that have crossed the barrier), the upper rows.
+
+This vertical arrangement follows the standard anatomy of the neurovascular unit, in which endothelial tight junctions, pericytes, and astrocyte endfeet jointly form the barrier [1, 3]. Because there is exactly one BMEC per column and cells are neither created nor destroyed at runtime, the barrier layer always contains 33 cells. Any cell that dies stays in place as a non-functional gap (see the section on cell death and repopulation).
+
+---
+
+## HOW IT WORKS
+
+### Cell agents
+
+**BMECs** are the barrier. Each tick, every living BMEC reads the chemical concentrations on its patch, updates its receptors, and recomputes its tight-junction (TJ) expression from a balance of junction-strengthening signals (angiopoietin-1, sonic hedgehog, Wnt, and a claudin-5 synthesis term) against junction-weakening signals (TNF-alpha, matrix metalloproteinase, thrombin/PAR-1 signalling, IL-1beta, reactive oxygen species, and NF-kB activity) [1, 3]. Each cell's permeability is then derived from its TJ expression plus contributions from caveolar transcytosis, local VEGF, ROS damage, and local MMP. Cells also manage Weibel-Palade body exocytosis, ICAM-1 display for leukocyte capture, and an NLRP3 inflammasome that can trigger cell death.
+
+**Pericytes** wrap the vessel from the basement-membrane side. They provide paracrine support (Ang-1, TGF-beta, Wnt), synthesise basement-membrane laminin, and contract or dilate in response to vasoactive signals. Under injury they can detach, and they re-attach and rebuild coverage slowly during recovery [11, 12, 13].
+
+**Astrocytes** extend endfeet onto the vessel and couple neuronal activity to the barrier, secreting Ang-1, Shh, and nitric oxide. They become reactive under inflammation, shifting their output toward VEGF.
+
+**Neurons** fire at a tunable rate and release glutamate, driving neurovascular coupling.
+
+**Microglia** survey for inflammatory signals and damage-associated molecular patterns (DAMPs). Above a damage threshold they polarise to a pro-inflammatory M1 state and secrete TNF-alpha and MMP; below it they adopt a reparative M2 state.
+
+**Perivascular macrophages (PVMs)** patrol the basement-membrane/endfeet interface and secrete TNF-alpha when activated.
+
+**Leukocytes** are recruited into the blood when the endothelium displays ICAM-1. They roll, adhere, and transmigrate across the barrier into the parenchyma, where they release MMP-9 and ROS before dying [21, 21b]. They provide the visible cellular arm of the inflammatory response.
+
+**OPCs** (oligodendrocyte precursor cells) are present in the parenchyma but passive in this version.
+
+### Chemical fields
+
+Around twenty patch variables represent diffusing, decaying chemical signals. Homeostatic fields include Ang-1, Shh, PDGF, VEGF, nitric oxide, glucose, glutamate, Wnt, and basement-membrane (ECM) integrity. Injury fields include DAMPs, ROS, thrombin, Ang-2, TNF-alpha, IL-1beta, NLRP3 priming, ICAM-1, MMP, and an edema index. Each field diffuses to neighbouring patches and decays at its own rate every tick.
+
+### The trauma cascade
+
+Pressing **Trigger Trauma** stamps a trauma site and starts a four-phase acute cascade that plays out over roughly the first 30 minutes: mechanical release of DAMPs, ROS, and thrombin; thrombin-driven Weibel-Palade exocytosis releasing Ang-2; NLRP3 priming and IL-1beta maturation; and ICAM-1 upregulation that recruits leukocytes [22, 23]. The severity, size, and location of the injury are set by sliders before triggering.
+
+### Cell death and its consequences
+
+When local NLRP3 priming exceeds a threshold, a BMEC can undergo **pyroptosis** (inflammatory cell death), with a per-tick probability that scales with how far NLRP3 is above threshold and with the pyroptosis-sensitivity slider [2]. A pyroptotic BMEC stops functioning entirely: it no longer maintains its junctions or contributes barrier function, and it continues to leak DAMPs and ROS onto its patch. It is not removed — it remains as a permanent gap in the endothelial row unless it is replaced (see Mechanism 8).
+
+This is the model's only route to irreversible barrier loss, and it is the key determinant of long-run outcome. Because the barrier-level tight-junction measure averages over all 33 cells, dead cells (frozen near zero TJ) pull that average down permanently. As a result, the final barrier state is quantised: it reflects how many of the 33 cells survived. Below a severity threshold (around 0.6), no cells die and the barrier recovers completely; above it, a severity-dependent number of cells are lost and the barrier plateaus below baseline.
+
+### Recovery mechanisms
+
+Eight mechanisms, grounded in the repair literature and acting on different timescales, drive recovery:
+
+**Mechanism 1 - Rho-flare local resealing (minutes).** When a cell's TJ expression drops, a localised contractile "flare" is triggered with a tunable probability, adding junction material for a few minutes. This gives rapid, local resealing of small breaches [6, 7, 7b].
+
+**Mechanism 2 - cAMP/Rac1 counter-signalling (tens of minutes).** Thrombin/PAR-1 activation builds cAMP in each cell, which damps the same PAR-1 retraction signal that produced it. This negative feedback makes a single insult self-limiting rather than progressive [8, 8b].
+
+**Mechanism 3 - Biphasic barrier opening (hours to days).** The barrier opens in two distinct waves, as observed after TBI: an early peak at roughly 4-6 hours and a second, delayed peak at 2-3 days [9, 9b]. The first, acute peak comes from direct mechanical injury and thrombin signalling and is resolved within hours by Mechanisms 1 and 2. The second peak arises from a neutrophil-associated MMP-9 wave. In the model this second wave is produced by a delayed-recruitment signal: the acute injury dose is "remembered" (it scales with severity), then released during a 12-to-48-hour window to drive a burst of MMP-9 at the endothelium, which reopens the barrier before resolving. The two peaks are separated by a trough during which the surviving barrier partially recovers. The second peak is most clearly separated at low-to-moderate severity, where the barrier reseals enough between waves to create a real trough; at high severity, cell loss keeps the barrier open and the second wave appears as a smaller step.
+
+**Mechanism 4 - Claudin-5 transcriptional overshoot (days to weeks).** While trauma signals persist, each cell's claudin-5 synthesis ramps up above baseline and stays elevated for a long time after the injury clears, reflecting the prolonged tight-junction overexpression seen during repair [10].
+
+**Mechanism 5 - MMP-9 resolution via the CypA pathway (days).** The clearance rate of MMP is tunable through a cypA-activity parameter, representing genotype-dependent repair speed (for example, faster apoE3-like versus slower apoE4-like resolution) [14].
+
+**Mechanism 6 - Pericyte repopulation (days).** Detached pericytes re-attach over time with a tunable probability and then rebuild coverage gradually, restoring paracrine support to the endothelium [11, 12, 13].
+
+**Mechanism 7 - Wnt/beta-catenin maintenance (ongoing).** Attached pericytes secrete Wnt, which suppresses Ang-2 and reinforces the Ang-1/Tie-2 axis that keeps the barrier stable [15, 16].
+
+**Mechanism 8 - BMEC repopulation (days to weeks).** A dead BMEC can be replaced by proliferation/migration from a living neighbour. Each tick, a pyroptotic cell that has a sufficiently healthy neighbour is replaced with a probability that scales with local VEGF; the replacement cell starts with immature (leaky) junctions and must then mature through Mechanisms 1-7. This is the only way the barrier can regain lost cells, and it operates slowly enough that it is only visible over multi-day runs. The baseline replacement rate is set in biologically interpretable units (percent of the layer per day) and converted internally to a per-tick probability; reported values are roughly 0-1%/day for quiescent endothelium [18, 19] and higher during the injury-driven reparative window, when VEGF-driven endothelial proliferation peaks at around 3 days and new-vessel density peaks near 2 weeks [20].
+
+---
+
+## HOW TO USE IT
+
+1. Press **Setup** to build the tissue and initialise all fields.
+2. Press **Go** to run.
+3. Press **Trigger Trauma** at any time to injure the barrier, or set **apply-trauma?** so the acute cascade persists.
+
+For a full recovery study, set the trauma parameters, trigger the trauma, and run out to at least several days (thousands to tens of thousands of ticks) so the slow mechanisms have time to act.
+
+### Baseline controls
+
+- **neuronal-activity**: neuron firing rate, scaling neurovascular coupling.
+- **initial-microglia**, **initial-neurons**: starting agent counts.
+- **inflammation-strength**, **apply-inflammation?**: optional sustained inflammatory perturbation.
+- **injury-strength**, **apply-injury?**: optional sustained ECM injury.
+- **resolution-speed**: global scaling of inflammatory clearance.
+
+### Trauma controls
+
+- **trauma-severity** (0-1): magnitude of the mechanical injury. This is the master dial for outcome.
+- **trauma-radius**, **trauma-location**: size and position of the injury (focal-center, focal-left, focal-right, or diffuse).
+- **nlrp3-priming-threshold**, **pyroptosis-sensitivity**: together these set how readily injured cells die, and therefore the ceiling on eventual recovery.
+- **leukocyte-adhesion-threshold**, **leukocyte-recruitment-rate**: control the leukocyte response.
+- **apply-trauma?**, **Trigger Trauma**, **Reset Trauma**: run/stop the cascade, stamp an injury, or clear trauma signals. Note that Reset Trauma does not resurrect dead cells; only Mechanism 8 does.
+
+### Recovery controls
+
+- **rho-flare-probability**, **rho-flare-duration**, **rho-flare-patch-rate**: Mechanism 1.
+- **camp-activation-rate**: Mechanism 2.
+- **claudin5-overshoot-rate**, **claudin5-relax-delay**: Mechanism 4.
+- **cypA-activity**: Mechanism 5 (MMP clearance speed / genotype).
+- **pericyte-repopulation-rate**: Mechanism 6.
+- **wnt-secretion-rate**, **wnt-ang2-suppression-threshold**, **wnt-ang2-suppression-rate**: Mechanism 7.
+- **BMEC-replacement-percent-per-day**, **VEGF-proliferation-gain**: Mechanism 8. Set the replacement rate to 0 to disable endothelial repopulation entirely.
+
+### Molecule probes
+
+- **Add Tracer**, **Add Drug**, **Glucose Bolus**: inject test molecules to measure barrier crossing, P-gp efflux, and GLUT1 transport.
+
+### Visualisation
+
+The **color-mode** chooser overlays any of ~16 chemical or state fields on the patches (zone, TJ expression, individual signals, edema, recovery signals, and so on). Active Rho-flares appear as yellow BMECs.
+
+---
+
+## MONITORS AND REPORTERS
+
+Monitors are grouped into baseline barrier health (TJ expression, permeability, glucose delivery, ECM integrity, inflammatory and neurovascular indices, capillary diameter, P-gp activity), trauma state (edema, ROS, IL-1beta, Ang-2/Ang-1 ratio, leukocytes in the CNS, cell-death count, time since trauma, detached pericytes), and recovery (cAMP, claudin-5 overshoot, cumulative Rho-flare events, pericyte coverage, live and repopulated BMEC counts).
+
+Three reporters are worth understanding together, because they separate the two things that "recovery" can mean:
+
+- **mean-TJ-expression** averages tight-junction expression over all 33 cells, including dead ones. This is the *barrier-level outcome*, and it is capped by how many cells survived.
+- **report-live-tj** averages only over living cells. This isolates *junctional repair* in the cells that are still alive. Surviving cells recover essentially completely at every severity; only the time taken scales with severity.
+- **report-dead-bmecs** counts cells currently dead. The gap between the two TJ measures is exactly this cell-loss deficit.
+
+Additional reporters expose repopulation events, leukocyte crossings, and the MMP concentration specifically at the endothelial layer (useful for confirming that the day-2 MMP wave reaches the barrier).
+
+---
+
+## THINGS TO NOTICE
+
+- At baseline the barrier is tight: TJ expression settles high and permeability low within the first half-hour.
+- After trauma, permeability shows a sharp acute peak, then (at low-to-moderate severity) recovers into a trough, then rises again around day 2 in a second, smaller peak before resolving. This biphasic shape is the signature of Mechanism 3 and matches the two-phase barrier opening reported after TBI [9, 9b].
+- The clearest biphasic curves appear at severities around 0.5-0.6. At higher severity the trough is shallow because dead cells keep the barrier open, so the second wave reads as a step rather than a separate hump.
+- Surviving cells always reseal fully; the persistent deficit at high severity is cell death, not failed junction repair. Watching mean-TJ-expression and report-live-tj side by side makes this split visible.
+- There is a threshold in trauma-severity (around 0.6-0.7) separating complete recovery from permanent partial deficit. It corresponds to the onset of pyroptotic cell loss.
+- Total DAMP does not return fully to zero when cells have died, because dead cells leak DAMPs indefinitely; the residual DAMP level indexes how many cells were lost.
+- Over multi-day runs, the dead-cell count slowly falls and the repopulation count rises as Mechanism 8 replaces lost cells.
+
+---
+
+## THINGS TO TRY
+
+1. **Find the death threshold.** Sweep trauma-severity from 0.2 to 1.0 and watch where the final mean-TJ-expression first drops below 1.0. That is where pyroptosis begins.
+
+2. **See the biphasic curve cleanly.** Run at severity 0.5 or 0.6 out to ~3000 ticks and plot permeability: acute peak, trough near day 1, second peak near day 2.
+
+3. **Scale the second wave.** The second peak is driven by the delayed-recruitment mechanism; comparing a mild injury (little delayed drive) against a stronger one shows how the second peak scales with severity.
+
+4. **Barrier outcome vs. junction repair.** In one run, plot mean-TJ-expression against report-live-tj. Their divergence is the fraction of the endothelium that died.
+
+5. **Endothelial repopulation on vs. off.** At high severity, run to 14 days (20,160 ticks) with BMEC-replacement-percent-per-day set to 0, then to 10. Compare the final barrier state and the live-cell count to see how much repopulation recovers.
+
+6. **Genotype and repair speed.** Compare cypA-activity high vs. low to model fast (apoE3-like) vs. slow (apoE4-like) MMP resolution, and watch recovery time [14].
+
+7. **Pericyte and Wnt support.** Set pericyte-repopulation-rate or wnt-secretion-rate to zero and check whether the barrier still stabilises after injury.
+
+8. **Focal vs. diffuse injury.** Compare trauma-location settings at equal severity and watch edema and leukocyte infiltration.
+
+---
+
+## AGENT COLOUR KEY
+
+BMECs: orange when healthy, shifting toward pink and dark red as junctions weaken, red when NF-kB is active, yellow during an active Rho-flare, and bright red when pyroptotic (dead). A freshly repopulated cell re-enters with immature junctions and so appears dark red until it matures.
+
+Pericytes: shades of brown for neutral, dilated, constricted, or thrombin-retracted states; grey when detached.
+
+Astrocytes: green when resting, yellow when reactive. Neurons: blue, brighter when firing fast. Microglia: violet when resting or M2, red when M1. PVMs: magenta, darker when activated. Leukocytes: tan neutrophils shifting to orange monocytes. Probe molecules: white tracer, cyan drug, yellow glucose.
+
+---
+
+## EXTENDING THE MODEL
+
+Natural extensions include: giving OPCs an active remyelination role; adding a pharmacological agent that modulates one of the eight recovery mechanisms; making the second inflammatory wave depend on a specific cell population rather than an aggregate signal; recording spatial maps of where the barrier fails and recovers; and calibrating the mechanism timescales against specific experimental datasets. The recovery mechanisms are deliberately separable, so single mechanisms can be disabled (usually by setting their rate to zero) to test their individual contribution.
+
+---
+
+## REFERENCES
+
+Full citations with DOIs. Entries marked (*) are the sources for the model's
+core mechanisms and are the ones to cite first if space is limited.
+
+**General BBB / neurovascular unit structure and injury**
+
+[1] (*) Chodobski A, Zink BJ, Szmydynger-Chodobska J. Blood-Brain Barrier Pathophysiology in Traumatic Brain Injury. Translational Stroke Research. 2011;2(4):492-516. DOI: 10.1007/s12975-011-0125-x. PMID: 22299022.
+
+[3] Tietz S, Engelhardt B. Brain barriers: Crosstalk between complex tight junctions and adherens junctions. Journal of Cell Biology. 2015;209(4):493-506. DOI: 10.1083/jcb.201412147. PMID: 26008742.
+
+[5] Ancillary reviews of BBB tight-junction and NVU organisation, cited by accession: PMID 37188542 / PMCID PMC10186232 ("What Are the Roles of Pericytes in the Neurovascular Unit and Its Disorders?"); PMCID PMC2634288; PMCID PMC4751726.
+
+**Mechanism 1 - Rho-flare local resealing**
+
+[6] (*) Stephenson RE, Higashi T, Erofeev IS, Arnold TR, Leda M, Goryachev AB, Miller AL. Rho Flares Repair Local Tight Junction Leaks. Developmental Cell. 2019;48(4):445-459.e5. DOI: 10.1016/j.devcel.2019.01.016.
+
+[7] Chumki SA, van den Goor LM, Hall BN, Miller AL. p115RhoGEF activates RhoA to support tight junction maintenance and remodeling. Molecular Biology of the Cell. 2022;33(14):ar136. DOI: 10.1091/mbc.E22-06-0205. PMID: 36200892.
+
+[7b] Varadarajan S, Chumki SA, Stephenson RE, Misterovich ER, Wu JL, Dudley CE, Erofeev IS, Goryachev AB, Miller AL. Mechanosensitive calcium flashes promote sustained RhoA activation during tight junction remodeling. Journal of Cell Biology. 2022;221(4):e202105107. DOI: 10.1083/jcb.202105107. PMID: 35254388.
+
+**Mechanism 2 - cAMP / Rac1 counter-signalling**
+
+[8] (*) Birukova AA, Zagranichnaya T, Fu P, Alekseeva E, Chen W, Jacobson JR, Birukov KG. Prostaglandins PGE2 and PGI2 promote endothelial barrier enhancement via PKA- and Epac1/Rap1-dependent Rac activation. Experimental Cell Research. 2007;313(11):2504-2520. PMCID: PMC1974901.
+
+[8b] Aslam M, Tanislav C, Troidl C, Schulz R, Hamm C, Gunduz D. cAMP controls the restoration of endothelial barrier function after thrombin-induced hyperpermeability via Rac1 activation. Physiological Reports. 2014;2(10):e12175. DOI: 10.14814/phy2.12175. PMCID: PMC4254100.
+
+**Mechanism 3 - Biphasic barrier opening after TBI**
+
+[9] (*) Baskaya MK, Rao AM, Dogan A, Donaldson D, Dempsey RJ. The biphasic opening of the blood-brain barrier in the cortex and hippocampus after traumatic brain injury in rats. Neuroscience Letters. 1997;226(1):33-36. PMID: 9153635.
+
+[9b] Kawoos U, Abutarboush R, Gu M, Chen Y, Statz JK, Goodrich SY, Ahlers ST. Blast-induced temporal alterations in blood-brain barrier properties in a rodent model. Scientific Reports. 2021;11:5906. DOI: 10.1038/s41598-021-84730-8. PMID: 33723300.
+
+**Mechanism 4 - Claudin-5 transcriptional overshoot**
+
+[10] Price L, Wilson C, Grant G. Blood-Brain Barrier Pathophysiology following Traumatic Brain Injury. In: Laskowitz D, Grant G, eds. Translational Research in Traumatic Brain Injury. Boca Raton (FL): CRC Press / Taylor and Francis; 2016. NCBI Bookshelf ID: NBK326726.
+
+**Mechanism 5 - apoE / CypA-dependent MMP-9 resolution**
+
+[14] (*) Main BS, Villapol S, Sloley SS, Barton DJ, Parsadanian M, Agbaegbu C, Stefos K, McCann MS, Washington PM, Rodriguez OC, Burns MP. Apolipoprotein E4 impairs spontaneous blood brain barrier repair following traumatic brain injury. Molecular Neurodegeneration. 2018;13(1):17. DOI: 10.1186/s13024-018-0249-5. PMID: 29618365.
+
+**Mechanism 6 - Pericyte detachment and repopulation**
+
+[11] Hori S, Ohtsuki S, Hosoya K, Nakashima E, Terasaki T. A pericyte-derived angiopoietin-1 multimeric complex induces occludin gene expression in brain capillary endothelial cells through Tie-2 activation in vitro. Journal of Neurochemistry. 2004;89(2):503-513. DOI: 10.1111/j.1471-4159.2004.02343.x.
+
+[12] Dohgu S, Takata F, Yamauchi A, Nakagawa S, Egawa T, Naito M, Tsuruo T, Sawada Y, Niwa M, Kataoka Y. Brain pericytes contribute to the induction and up-regulation of blood-brain barrier functions through transforming growth factor-beta production. Brain Research. 2005;1038(2):208-215.
+
+[13] (*) Armulik A, Genove G, Mae M, Nisancioglu MH, Wallgard E, Niaudet C, He L, Norlin J, Lindblom P, Strittmatter K, Johansson BR, Betsholtz C. Pericytes regulate the blood-brain barrier. Nature. 2010;468(7323):557-561. DOI: 10.1038/nature09522. PMID: 20944627.
+
+**Mechanism 7 - Wnt / beta-catenin barrier maintenance**
+
+[15] (*) Daneman R, Agalliu D, Zhou L, Kuhnert F, Kuo CJ, Barres BA. Wnt/beta-catenin signaling is required for CNS, but not non-CNS, angiogenesis. Proceedings of the National Academy of Sciences USA. 2009;106(2):641-646. DOI: 10.1073/pnas.0805165106. PMID: 19129494. (Correction: PNAS. 2009;106(15):6422. DOI: 10.1073/pnas.0901563106 - figure error only.)
+
+[16] Liebner S, Corada M, Bangsow T, Babbage J, Taddei A, Czupalla CJ, Reis M, Felici A, Wolburg H, Fruttiger M, Taketo MM, von Melchner H, Plate KH, Gerhardt H, Dejana E. Wnt/beta-catenin signaling controls development of the blood-brain barrier. Journal of Cell Biology. 2008;183(3):409-417. DOI: 10.1083/jcb.200806024. PMID: 18955553.
+
+**Mechanism 8 - Endothelial turnover and injury-induced proliferation**
+
+[18] (*) Hobson B, Denekamp J. Endothelial proliferation in tumours and normal tissues: continuous labelling studies. British Journal of Cancer. 1984;49(4):405-413. DOI: 10.1038/bjc.1984.66. PMID: 6201181. (Turnover time of normal-tissue endothelium estimated at 47-23,000 days.)
+
+[19] Erdbruegger U, Haubitz M, Woywodt A. Circulating endothelial cells: a novel marker of endothelial damage. Clinica Chimica Acta. 2006;373(1-2):17-26. DOI: 10.1016/j.cca.2006.05.016. PMID: 16836991. (Note: this is a methodological review of circulating endothelial cells; it does not itself state a 0-1%/day turnover figure. Cite [18] for the turnover-time range.)
+
+[20] (*) Morgan R, Kreipke CW, Roberts G, Bagchi M, Rafols JA. Neovascularization following traumatic brain injury: possible evidence for both angiogenesis and vasculogenesis. Neurological Research. 2007;29(4):375-381. DOI: 10.1179/016164107X204693. PMID: 17626733. (VEGF/VEGFR2 rise after trauma; BrdU confirms new vessels by 48 h.)
+
+**Pyroptosis and irreversible endothelial cell loss**
+
+[2] (*) Bellut M, Papp L, Bieber M, Kraft P, Stoll G, Schuhmann MK. NLRP3 inflammasome inhibition alleviates hypoxic endothelial cell death in vitro and protects blood-brain barrier integrity in murine stroke. Cell Death & Disease. 2022;13(1):20. DOI: 10.1038/s41419-021-04379-z. PMCID: PMC8688414. (Establishes endothelial NLRP3 -> caspase-1 -> gasdermin-D pyroptosis of brain endothelial cells, endothelial MMP-9 release, and consequent ZO-1 loss and barrier breakdown. Ischemic stroke model.)
+
+**Leukocyte recruitment and transmigration**
+
+[21] Neutrophils in traumatic brain injury (TBI): friend or foe? Journal of Neuroinflammation. 2018;15(1):146. DOI: 10.1186/s12974-018-1173-x. PMCID: PMC5960133.
+
+[21b] Neuroinflammation. In: Laskowitz D, Grant G, eds. Translational Research in Traumatic Brain Injury. Boca Raton (FL): CRC Press / Taylor and Francis; 2016. NCBI Bookshelf ID: NBK326720.
+
+**Trauma cascade: DAMPs and thrombin-driven Ang-2 release**
+
+[22] High Mobility Group Box-1 and Blood-Brain Barrier Disruption. Cells. 2020;9(12):2650. DOI: 10.3390/cells9122650. PMCID: PMC7764171.
+
+[23] (*) Fiedler U, Scharpfenecker M, Koidl S, Hegen A, Grunow V, Schmidt JM, Kriz W, Thurston G, Augustin HG. The Tie-2 ligand angiopoietin-2 is stored in and rapidly released upon stimulation from endothelial cell Weibel-Palade bodies. Blood. 2004;103(11):4150-4156. (Ang-2 colocalises with von Willebrand factor in Weibel-Palade bodies and is secreted within minutes of thrombin stimulation.)
+
+[23b] Bae J-S, Rezaie AR. Thrombin upregulates the angiopoietin-Tie2 axis: endothelial protein C receptor occupancy prevents the thrombin mobilization of angiopoietin 2 and P-selectin from Weibel-Palade bodies. Journal of Thrombosis and Haemostasis. 2010. DOI: 10.1111/j.1538-7836.2010.03812.x. (PAR-1 dependence of Ang-2 release.)
+
+**Notes on this reference list**
+
+Reference numbers [4] and [17] have been retired. They corresponded to citations that could not be located in the literature and for which no substitute was required; the claims they supported are carried by [1], [3], [15] and [16].
+
+Author lists for [21] and [22] should be confirmed from their DOIs before use in a manuscript; the DOIs uniquely identify both papers.
+
+The model is a mechanistic synthesis intended for exploration and hypothesis generation rather than a fitted reproduction of any single dataset.]]></info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="sheep" rotatable="false" editableColorIndex="15">
+      <circle x="203" y="65" marked="true" color="-1" diameter="88" filled="true"></circle>
+      <circle x="70" y="65" marked="true" color="-1" diameter="162" filled="true"></circle>
+      <circle x="150" y="105" marked="true" color="-1" diameter="120" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="218" y="120"></point>
+        <point x="240" y="165"></point>
+        <point x="255" y="165"></point>
+        <point x="278" y="120"></point>
+      </polygon>
+      <circle x="214" y="72" marked="false" color="-1920102913" diameter="67" filled="true"></circle>
+      <rectangle endX="179" startY="223" marked="true" color="-1" endY="298" startX="164" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="45" y="285"></point>
+        <point x="30" y="285"></point>
+        <point x="30" y="240"></point>
+        <point x="15" y="195"></point>
+        <point x="45" y="210"></point>
+      </polygon>
+      <circle x="3" y="83" marked="true" color="-1" diameter="150" filled="true"></circle>
+      <rectangle endX="80" startY="221" marked="true" color="-1" endY="296" startX="65" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="210" y="285"></point>
+        <point x="210" y="240"></point>
+        <point x="240" y="210"></point>
+        <point x="195" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="276" y="85"></point>
+        <point x="285" y="105"></point>
+        <point x="302" y="99"></point>
+        <point x="294" y="83"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="219" y="85"></point>
+        <point x="210" y="105"></point>
+        <point x="193" y="99"></point>
+        <point x="201" y="83"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="wolf" rotatable="false" editableColorIndex="0">
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="2" y="194"></point>
+        <point x="13" y="197"></point>
+        <point x="30" y="191"></point>
+        <point x="38" y="193"></point>
+        <point x="38" y="205"></point>
+        <point x="20" y="226"></point>
+        <point x="20" y="257"></point>
+        <point x="27" y="265"></point>
+        <point x="38" y="266"></point>
+        <point x="40" y="260"></point>
+        <point x="31" y="253"></point>
+        <point x="31" y="230"></point>
+        <point x="60" y="206"></point>
+        <point x="68" y="198"></point>
+        <point x="75" y="209"></point>
+        <point x="66" y="228"></point>
+        <point x="65" y="243"></point>
+        <point x="82" y="261"></point>
+        <point x="84" y="268"></point>
+        <point x="100" y="267"></point>
+        <point x="103" y="261"></point>
+        <point x="77" y="239"></point>
+        <point x="79" y="231"></point>
+        <point x="100" y="207"></point>
+        <point x="98" y="196"></point>
+        <point x="119" y="201"></point>
+        <point x="143" y="202"></point>
+        <point x="160" y="195"></point>
+        <point x="166" y="210"></point>
+        <point x="172" y="213"></point>
+        <point x="173" y="238"></point>
+        <point x="167" y="251"></point>
+        <point x="160" y="248"></point>
+        <point x="154" y="265"></point>
+        <point x="169" y="264"></point>
+        <point x="178" y="247"></point>
+        <point x="186" y="240"></point>
+        <point x="198" y="260"></point>
+        <point x="200" y="271"></point>
+        <point x="217" y="271"></point>
+        <point x="219" y="262"></point>
+        <point x="207" y="258"></point>
+        <point x="195" y="230"></point>
+        <point x="192" y="198"></point>
+        <point x="210" y="184"></point>
+        <point x="227" y="164"></point>
+        <point x="242" y="144"></point>
+        <point x="259" y="145"></point>
+        <point x="284" y="151"></point>
+        <point x="277" y="141"></point>
+        <point x="293" y="140"></point>
+        <point x="299" y="134"></point>
+        <point x="297" y="127"></point>
+        <point x="273" y="119"></point>
+        <point x="270" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="-1" y="195"></point>
+        <point x="14" y="180"></point>
+        <point x="36" y="166"></point>
+        <point x="40" y="153"></point>
+        <point x="53" y="140"></point>
+        <point x="82" y="131"></point>
+        <point x="134" y="133"></point>
+        <point x="159" y="126"></point>
+        <point x="188" y="115"></point>
+        <point x="227" y="108"></point>
+        <point x="236" y="102"></point>
+        <point x="238" y="98"></point>
+        <point x="268" y="86"></point>
+        <point x="269" y="92"></point>
+        <point x="281" y="87"></point>
+        <point x="269" y="103"></point>
+        <point x="269" y="113"></point>
+      </polygon>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="BBBABM 2nd Trauma-severity parameter sweep" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="true">
+      <setup>setup
+add-tracer
+trigger-trauma</setup>
+      <go>go</go>
+      <exitCondition>ticks = 5760</exitCondition>
+      <metrics>
+        <metric>mean-TJ-expression</metric>
+        <metric>mean-Edema-index</metric>
+        <metric>Mean-permeability</metric>
+        <metric>total-TNFa</metric>
+        <metric>total-IL1b</metric>
+        <metric>total-MMP</metric>
+        <metric>total-DAMP</metric>
+        <metric>CNS-tracer</metric>
+        <metric>report-live-tj</metric>
+        <metric>report-dead-bmecs</metric>
+        <metric>report-repopulation-count</metric>
+      </metrics>
+      <constants>
+        <steppedValueSet variable="trauma-severity" first="0.2" step="0.1" last="1"></steppedValueSet>
+        <enumeratedValueSet variable="injury-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="camp-activation-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-inflammation?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-relax-delay">
+          <value value="1500"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="resolution-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-injury?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-overshoot-rate">
+          <value value="0.001"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-location">
+          <value value="&quot;diffuse&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-threshold">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nlrp3-priming-threshold">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-radius">
+          <value value="20"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="color-mode">
+          <value value="&quot;TNF-a Signal&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-duration">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-probability">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-microglia">
+          <value value="8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-adhesion-threshold">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-neurons">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-secretion-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="burn-in-ticks">
+          <value value="200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-trauma?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pyroptosis-sensitivity">
+          <value value="0.1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="inflammation-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="neuronal-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-patch-rate">
+          <value value="0.03"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-recruitment-rate">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pericyte-repopulation-rate">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cypA-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="BBBABM_V14_TraumaParameterSweep-14days" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="true">
+      <setup>setup
+add-tracer
+trigger-trauma</setup>
+      <go>go</go>
+      <exitCondition>ticks = 20161</exitCondition>
+      <metrics>
+        <metric>mean-TJ-expression</metric>
+        <metric>mean-Edema-index</metric>
+        <metric>Mean-permeability</metric>
+        <metric>total-TNFa</metric>
+        <metric>total-IL1b</metric>
+        <metric>total-MMP</metric>
+        <metric>total-DAMP</metric>
+        <metric>CNS-tracer</metric>
+        <metric>report-live-tj</metric>
+        <metric>report-dead-bmecs</metric>
+        <metric>report-repopulation-count</metric>
+        <metric>total-leukocytes-in-cns</metric>
+      </metrics>
+      <constants>
+        <steppedValueSet variable="trauma-severity" first="0.2" step="0.1" last="0.9"></steppedValueSet>
+        <enumeratedValueSet variable="injury-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="VEGF-proliferation-gain">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="camp-activation-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-inflammation?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-relax-delay">
+          <value value="1500"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="resolution-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-injury?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-overshoot-rate">
+          <value value="0.001"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-location">
+          <value value="&quot;diffuse&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-threshold">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nlrp3-priming-threshold">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-radius">
+          <value value="20"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="color-mode">
+          <value value="&quot;VEGF&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-duration">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-probability">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-microglia">
+          <value value="8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-adhesion-threshold">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-neurons">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-secretion-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="burn-in-ticks">
+          <value value="200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-trauma?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pyroptosis-sensitivity">
+          <value value="0.1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="inflammation-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="BMEC-replacement-percent-per-day">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="neuronal-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-patch-rate">
+          <value value="0.03"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-recruitment-rate">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pericyte-repopulation-rate">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cypA-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="BBBABM_V14_TraumaParameterSweep-14days (Leuk in CNS, NO)" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="true">
+      <setup>setup
+add-tracer
+trigger-trauma</setup>
+      <go>go</go>
+      <exitCondition>ticks = 20161</exitCondition>
+      <metrics>
+        <metric>total-leukocytes-in-cns</metric>
+        <metric>NO-parenchyma</metric>
+      </metrics>
+      <constants>
+        <steppedValueSet variable="trauma-severity" first="0.2" step="0.1" last="0.9"></steppedValueSet>
+        <enumeratedValueSet variable="injury-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="VEGF-proliferation-gain">
+          <value value="6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="camp-activation-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-inflammation?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-relax-delay">
+          <value value="1500"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="resolution-speed">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-injury?">
+          <value value="false"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="claudin5-overshoot-rate">
+          <value value="0.001"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-location">
+          <value value="&quot;diffuse&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-threshold">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nlrp3-priming-threshold">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="trauma-radius">
+          <value value="20"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="color-mode">
+          <value value="&quot;VEGF&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-duration">
+          <value value="5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-probability">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-microglia">
+          <value value="8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-adhesion-threshold">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="initial-neurons">
+          <value value="15"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-secretion-rate">
+          <value value="0.05"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="burn-in-ticks">
+          <value value="200"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="apply-trauma?">
+          <value value="true"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pyroptosis-sensitivity">
+          <value value="0.1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="inflammation-strength">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="BMEC-replacement-percent-per-day">
+          <value value="10"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="neuronal-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="wnt-ang2-suppression-rate">
+          <value value="0.02"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="rho-flare-patch-rate">
+          <value value="0.03"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="leukocyte-recruitment-rate">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="pericyte-repopulation-rate">
+          <value value="0.01"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="cypA-activity">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>
